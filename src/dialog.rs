@@ -11,7 +11,7 @@ use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::{
-    App, Bounds, Context, Entity, FontWeight, SharedString, Subscription, TitlebarOptions, WeakEntity, Window,
+    App, Bounds, Context, Div, Entity, FontWeight, SharedString, Subscription, TitlebarOptions, WeakEntity, Window,
     WindowBounds, WindowKind, WindowOptions, div, prelude::*, px, size,
 };
 
@@ -61,10 +61,11 @@ pub struct AddDialog {
     _subscriptions: Vec<Subscription>,
 }
 
-/// A dialog window's options: native modal, its title, and its size in logical pixels.
-fn options(title: &'static str, width: f32, height: f32, cx: &App) -> WindowOptions {
+/// A dialog window's options: native modal, its title, and its width in logical pixels. Its
+/// height follows its content, through `page`.
+fn options(title: &'static str, width: f32, cx: &App) -> WindowOptions {
     WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(width), px(height)), cx))),
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(width), px(200.)), cx))),
         titlebar: Some(TitlebarOptions { title: Some(title.into()), ..Default::default() }),
         kind: WindowKind::Dialog,
         is_resizable: false,
@@ -73,7 +74,7 @@ fn options(title: &'static str, width: f32, height: f32, cx: &App) -> WindowOpti
 }
 
 pub fn add(player: WeakEntity<Player>, cx: &mut App) {
-    let options = options("Add playlist", 480., 470., cx);
+    let options = options("Add playlist", 480., cx);
     gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| AddDialog::new(player, window, cx))).detach();
 }
 
@@ -222,14 +223,11 @@ impl Render for AddDialog {
         });
         let selected = Method::ALL.iter().position(|method| *method == self.method).unwrap_or_default();
 
-        v_flex()
+        let content = v_flex()
             .key_context("AddDialog")
             .on_action(cx.listener(|_, _: &Escape, window, _| window.remove_window()))
-            .size_full()
             .p_5()
             .gap_4()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
             .child(
                 v_flex()
                     .gap_1()
@@ -246,7 +244,6 @@ impl Render for AddDialog {
             )
             .child(Form::new().children(fields).child(Field::new().label(name).child(Input::new(&self.name))))
             .children(notice)
-            .child(div().flex_1())
             .child(
                 h_flex()
                     .justify_end()
@@ -259,7 +256,8 @@ impl Render for AddDialog {
                             .loading(self.busy)
                             .on_click(cx.listener(|this, _, window, cx| this.add(window, cx))),
                     ),
-            )
+            );
+        page(content, cx)
     }
 }
 
@@ -271,7 +269,7 @@ pub fn confirm(
     confirmed: impl FnOnce(&mut App) + 'static,
     cx: &mut App,
 ) {
-    let options = options("Confirm", 420., 200., cx);
+    let options = options("Confirm", 420., cx);
     let confirm = Confirm { title: title.into(), message, action, confirmed: Some(Box::new(confirmed)) };
     gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| confirm)).detach();
 }
@@ -285,17 +283,13 @@ struct Confirm {
 
 impl Render for Confirm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
+        let content = v_flex()
             .key_context("Confirm")
             .on_action(cx.listener(|_, _: &Escape, window, _| window.remove_window()))
-            .size_full()
             .p_5()
             .gap_2()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
             .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(self.title.clone()))
             .child(div().text_sm().text_color(cx.theme().muted_foreground).child(self.message))
-            .child(div().flex_1())
             .child(
                 h_flex()
                     .justify_end()
@@ -309,6 +303,23 @@ impl Render for Confirm {
                             window.remove_window();
                         },
                     ))),
-            )
+            );
+        page(content, cx)
     }
+}
+
+/// A dialog's page: its content at the height it needs, with the window made that tall, so
+/// nothing is cut off whatever the fields, messages and fonts.
+fn page(content: Div, cx: &App) -> Div {
+    div()
+        .size_full()
+        .bg(cx.theme().background)
+        .text_color(cx.theme().foreground)
+        .child(content)
+        .on_children_prepainted(|bounds, window, cx| {
+            let (height, viewport) = (bounds[0].size.height, window.viewport_size());
+            if height.round() != viewport.height.round() {
+                window.defer(cx, move |window, _| window.resize(size(viewport.width, height)));
+            }
+        })
 }
