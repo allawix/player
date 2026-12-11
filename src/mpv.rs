@@ -63,7 +63,10 @@ impl Mpv {
 const FORMAT_FLAG: c_int = 3;
 const FORMAT_DOUBLE: c_int = 5;
 
-#[link(name = "mpv")]
+// On Windows the player links straight to the DLL that mpv's Windows builds ship, so building
+// needs no import library.
+#[cfg_attr(windows, link(name = "libmpv-2", kind = "raw-dylib"))]
+#[cfg_attr(not(windows), link(name = "mpv"))]
 unsafe extern "C" {
     fn mpv_create() -> *mut c_void;
     fn mpv_set_option_string(mpv: *mut c_void, name: *const c_char, value: *const c_char) -> c_int;

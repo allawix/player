@@ -1,6 +1,9 @@
 //! A video player and TV client: mpv draws the video into a native surface of its own, GPUI Kit
 //! draws the controls under it and the library beside it, and SQLite keeps the library.
 
+// A Windows app, not a console program: no terminal window opens with the player.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod controls;
 mod db;
 mod dialog;

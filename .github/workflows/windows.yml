@@ -1,0 +1,30 @@
+# Builds the Windows player on every push. Download it from the run's page, under Artifacts.
+name: Windows
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release
+
+      # libmpv for Windows, from mpv's Windows builds. The player loads it from beside itself.
+      - name: Get libmpv
+        run: |
+          curl -L -o mpv.7z https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261210/mpv-dev-x86_64-20261210-git-afd386480c.7z
+          7z e mpv.7z libmpv-2.dll
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: player-windows
+          path: |
+            target/release/player.exe
+            libmpv-2.dll
