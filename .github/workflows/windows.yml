@@ -5,7 +5,7 @@ on:
   push:
     branches: [main]
     # Only when the code changes, not for a README or the like.
-    paths: ['src/**', 'Cargo.*', '.github/workflows/windows.yml']
+    paths: ['src/**', 'Cargo.*', '.cargo/**', '.github/workflows/windows.yml']
   workflow_dispatch:
 
 jobs:
@@ -19,18 +19,16 @@ jobs:
         with:
           cache-on-failure: true
 
-      - name: Build
-        run: cargo build --release
-
-      # libmpv for Windows, from mpv's Windows builds. The player loads it from beside itself.
+      # libmpv for Windows, from mpv's Windows builds. It's built into player.exe.
       - name: Get libmpv
         run: |
           curl -L -o mpv.7z https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261210/mpv-dev-x86_64-20261210-git-afd386480c.7z
           7z e mpv.7z libmpv-2.dll
 
+      - name: Build
+        run: cargo build --release
+
       - uses: actions/upload-artifact@v7
         with:
           name: player-windows
-          path: |
-            target/release/player.exe
-            libmpv-2.dll
+          path: target/release/player.exe

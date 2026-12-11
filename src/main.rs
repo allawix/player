@@ -543,6 +543,8 @@ fn load_sources(db: &Db) -> Vec<Source> {
 }
 
 fn main() {
+    #[cfg(windows)]
+    mpv::unpack();
     let app = gpui_kit::application().with_assets(ui::Icons).with_http_client(Arc::new(ui::Http));
     app.run(|cx: &mut App| {
         gpui_kit::init(cx);

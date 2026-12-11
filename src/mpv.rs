@@ -64,7 +64,7 @@ const FORMAT_FLAG: c_int = 3;
 const FORMAT_DOUBLE: c_int = 5;
 
 // On Windows the player links straight to the DLL that mpv's Windows builds ship, so building
-// needs no import library.
+// needs no import library. It's loaded late, on first use, so `unpack` can put it in place first.
 #[cfg_attr(windows, link(name = "libmpv-2", kind = "raw-dylib"))]
 #[cfg_attr(not(windows), link(name = "mpv"))]
 unsafe extern "C" {
@@ -120,4 +120,26 @@ pub mod render {
         pub fn mpv_render_context_update(ctx: *mut c_void) -> u64;
         pub fn mpv_render_context_render(ctx: *mut c_void, params: *mut RenderParam) -> c_int;
     }
+}
+
+/// On Windows, libmpv travels inside the player, so the player is a single file. Before the
+/// first call into libmpv it's written to the player's data folder, when not there already,
+/// and loaded from there.
+#[cfg(windows)]
+pub fn unpack() {
+    use std::os::windows::ffi::OsStrExt;
+    static DLL: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/libmpv-2.dll"));
+    let path = crate::db::folder().join("libmpv-2.dll");
+    if std::fs::metadata(&path).map(|file| file.len()).ok() != Some(DLL.len() as u64) {
+        std::fs::create_dir_all(crate::db::folder()).unwrap();
+        std::fs::write(&path, DLL).unwrap();
+    }
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    unsafe { LoadLibraryW(path.as_ptr()) };
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn LoadLibraryW(name: *const u16) -> *mut c_void;
 }

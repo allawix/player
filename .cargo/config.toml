@@ -1,0 +1,3 @@
+# On Windows, libmpv loads on first use rather than at start, so the player can unpack it first.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "link-arg=/DELAYLOAD:libmpv-2.dll", "-C", "link-arg=delayimp.lib"]
