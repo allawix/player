@@ -1,0 +1,72 @@
+# Builds the player for Windows and Linux on every push, and puts both in the "latest" release,
+# whose download links never change.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    # Only when the code changes, not for a README or the like.
+    paths: ['src/**', 'Cargo.*', '.cargo/**', '.github/workflows/build.yml']
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      # Keeps the compiled dependencies between runs, even from a run that failed.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      # libmpv for Windows, from mpv's Windows builds. It's built into player.exe.
+      - name: Get libmpv
+        run: |
+          curl -L -o mpv.7z https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261210/mpv-dev-x86_64-20261210-git-afd386480c.7z
+          7z e mpv.7z libmpv-2.dll
+
+      - run: cargo build --release
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: target/release/player.exe
+
+  linux:
+    # Ubuntu 24.04 has libmpv 2, the version current distributions ship. The player runs where
+    # libmpv is installed, which comes with mpv on every distribution.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      # libmpv, and what GPUI draws and takes input with on X11 and Wayland.
+      - name: Get libraries
+        run: >
+          sudo apt-get update && sudo apt-get install -y libmpv-dev libwayland-dev libegl-dev libxcb1-dev
+          libxkbcommon-dev libxkbcommon-x11-dev libfontconfig-dev libfreetype-dev
+
+      - run: cargo build --release && strip target/release/player
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: target/release/player
+
+  release:
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      # The release is made again each time, so it always holds the newest build.
+      - run: |
+          gh release delete latest --cleanup-tag --yes || true
+          gh release create latest player.exe player --target "$GITHUB_SHA" --title "Latest build" \
+            --notes "Built from $GITHUB_SHA. Linux needs mpv installed, and \`chmod +x player\` after downloading."
