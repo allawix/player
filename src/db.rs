@@ -1,0 +1,524 @@
+//! The player's data, in one SQLite file: sources, their categories and items, the TV guide,
+//! favorites and watch history.
+
+use rusqlite::{Connection, OptionalExtension, Params, Row, params};
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const SCHEMA: &str = "
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+
+-- Where items come from: a playlist of URLs the user typed, an IPTV list (M3U), or an Xtream
+-- Codes account. `guide` is the address of the source's TV guide, once its catalog names one.
+CREATE TABLE IF NOT EXISTS sources (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL,
+    url TEXT NOT NULL,
+    username TEXT NOT NULL,
+    password TEXT NOT NULL,
+    guide TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS categories (
+    source_id INTEGER NOT NULL REFERENCES sources (id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    key TEXT NOT NULL,
+    name TEXT NOT NULL,
+    PRIMARY KEY (source_id, kind, key)
+);
+
+-- Anything a source has: a video, a live channel, a movie, a series, or one of its episodes.
+-- `key` is what the source calls it (its id, or else its URL), so a refresh updates the same
+-- row, and favorites and history that point at it survive. `generation` counts refreshes, so
+-- rows the source stopped listing can be told apart and removed.
+CREATE TABLE IF NOT EXISTS items (
+    id INTEGER PRIMARY KEY,
+    source_id INTEGER NOT NULL REFERENCES sources (id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    key TEXT NOT NULL,
+    category TEXT NOT NULL,
+    series_id INTEGER REFERENCES items (id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    url TEXT NOT NULL,
+    epg_id TEXT NOT NULL,
+    search TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    generation INTEGER NOT NULL,
+    UNIQUE (source_id, kind, key)
+);
+CREATE INDEX IF NOT EXISTS items_by_category ON items (source_id, kind, category, position);
+CREATE INDEX IF NOT EXISTS items_by_series ON items (series_id, position);
+
+-- The TV guide: what's on each channel and when, in seconds since 1970.
+CREATE TABLE IF NOT EXISTS programs (
+    source_id INTEGER NOT NULL REFERENCES sources (id) ON DELETE CASCADE,
+    epg_id TEXT NOT NULL,
+    start INTEGER NOT NULL,
+    stop INTEGER NOT NULL,
+    title TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS programs_by_channel ON programs (source_id, epg_id, stop);
+
+CREATE TABLE IF NOT EXISTS favorites (
+    item_id INTEGER PRIMARY KEY REFERENCES items (id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS history (
+    item_id INTEGER PRIMARY KEY REFERENCES items (id) ON DELETE CASCADE,
+    watched INTEGER NOT NULL
+);
+";
+
+/// Changes to the schema since its first version, each applied once, in order. SQLite's
+/// `user_version` counts how many a database has had.
+const MIGRATIONS: &[&str] = &["ALTER TABLE items ADD COLUMN logo TEXT NOT NULL DEFAULT ''"];
+
+const UPSERT_ITEM: &str = "
+INSERT INTO items (source_id, kind, key, category, series_id, title, url, epg_id, search, position, generation, logo)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+ON CONFLICT (source_id, kind, key) DO UPDATE SET
+    category = excluded.category, series_id = excluded.series_id, title = excluded.title,
+    url = excluded.url, epg_id = excluded.epg_id, search = excluded.search,
+    position = excluded.position, generation = excluded.generation, logo = excluded.logo
+";
+
+/// The columns `item` reads, in its order.
+const ITEM: &str = "items.id, items.source_id, items.kind, items.key, items.title, items.url, items.epg_id,
+    items.logo, items.id IN (SELECT item_id FROM favorites)";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SourceKind {
+    Playlist,
+    M3u,
+    Xtream,
+}
+
+impl SourceKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Playlist => "playlist",
+            Self::M3u => "m3u",
+            Self::Xtream => "xtream",
+        }
+    }
+
+    fn parse(text: &str) -> Self {
+        match text {
+            "m3u" => Self::M3u,
+            "xtream" => Self::Xtream,
+            _ => Self::Playlist,
+        }
+    }
+
+    /// The kinds of item the source has, each shown under its own tab.
+    pub fn kinds(self) -> &'static [Kind] {
+        match self {
+            Self::Playlist => &[Kind::Video],
+            Self::M3u => &[Kind::Live],
+            Self::Xtream => &[Kind::Live, Kind::Movie, Kind::Series],
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Video,
+    Live,
+    Movie,
+    Series,
+    Episode,
+}
+
+impl Kind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Video => "video",
+            Self::Live => "live",
+            Self::Movie => "movie",
+            Self::Series => "series",
+            Self::Episode => "episode",
+        }
+    }
+
+    fn parse(text: &str) -> Self {
+        match text {
+            "live" => Self::Live,
+            "movie" => Self::Movie,
+            "series" => Self::Series,
+            "episode" => Self::Episode,
+            _ => Self::Video,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Video => "Videos",
+            Self::Live => "Live",
+            Self::Movie => "Movies",
+            Self::Series => "Series",
+            Self::Episode => "Episodes",
+        }
+    }
+
+    /// Whether a source lists items of this kind in categories.
+    pub fn has_categories(self) -> bool {
+        matches!(self, Self::Live | Self::Movie | Self::Series)
+    }
+}
+
+#[derive(Clone)]
+pub struct Source {
+    pub id: i64,
+    pub name: String,
+    pub kind: SourceKind,
+    /// A playlist's is empty, an M3U source's is its list's address, an Xtream source's its server.
+    pub url: String,
+    pub username: String,
+    pub password: String,
+    pub guide: String,
+}
+
+impl Source {
+    /// A source not stored yet, so without an id.
+    pub fn new(name: String, kind: SourceKind, url: String, username: String, password: String) -> Self {
+        Self { id: 0, name, kind, url, username, password, guide: String::new() }
+    }
+}
+
+#[derive(Clone)]
+pub struct Item {
+    pub id: i64,
+    pub source_id: i64,
+    pub kind: Kind,
+    pub key: String,
+    pub title: String,
+    pub url: String,
+    pub epg_id: String,
+    /// The address of its picture: a channel's logo, a movie's poster. Empty if it has none.
+    pub logo: String,
+    pub favorite: bool,
+}
+
+/// What a source lists, as downloaded.
+#[derive(Default)]
+pub struct Catalog {
+    pub categories: Vec<Category>,
+    pub items: Vec<NewItem>,
+    pub guide: Option<String>,
+}
+
+pub struct Category {
+    pub kind: Kind,
+    pub key: String,
+    pub name: String,
+}
+
+pub struct NewItem {
+    pub kind: Kind,
+    pub key: String,
+    pub category: String,
+    pub title: String,
+    pub url: String,
+    pub epg_id: String,
+    pub logo: String,
+}
+
+pub struct Program {
+    pub epg_id: String,
+    pub start: i64,
+    pub stop: i64,
+    pub title: String,
+}
+
+pub struct Db(Connection);
+
+impl Db {
+    /// Opens the database, making it on first use. Each thread that writes opens its own.
+    pub fn open() -> Self {
+        std::fs::create_dir_all(folder()).unwrap();
+        let connection = Connection::open(folder().join("player.db")).unwrap();
+        // Downloads write from other threads, so wait for them instead of failing.
+        connection.busy_timeout(Duration::from_secs(10)).unwrap();
+        connection.execute_batch(SCHEMA).unwrap();
+        let applied: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+        for (version, migration) in MIGRATIONS.iter().enumerate().skip(applied as usize) {
+            connection.execute_batch(migration).unwrap();
+            connection.pragma_update(None, "user_version", version as i64 + 1).unwrap();
+        }
+        Self(connection)
+    }
+
+    pub fn sources(&self) -> Vec<Source> {
+        let mut statement = self
+            .0
+            .prepare_cached("SELECT id, name, kind, url, username, password, guide FROM sources ORDER BY name")
+            .unwrap();
+        let sources = statement.query_map([], |row| {
+            Ok(Source {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                kind: SourceKind::parse(&row.get::<_, String>(2)?),
+                url: row.get(3)?,
+                username: row.get(4)?,
+                password: row.get(5)?,
+                guide: row.get(6)?,
+            })
+        });
+        sources.unwrap().map(Result::unwrap).collect()
+    }
+
+    /// Stores a source, or updates the one with the same name, and returns its id.
+    pub fn add_source(&self, source: &Source) -> i64 {
+        self.0
+            .query_row(
+                "INSERT INTO sources (name, kind, url, username, password) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (name) DO UPDATE SET
+                     kind = excluded.kind, url = excluded.url,
+                     username = excluded.username, password = excluded.password
+                 RETURNING id",
+                params![source.name, source.kind.as_str(), source.url, source.username, source.password],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    /// Removes a source, and with it everything it had: categories, items, guide, favorites, history.
+    pub fn remove_source(&self, id: i64) {
+        self.0.execute("DELETE FROM sources WHERE id = ?1", [id]).unwrap();
+    }
+
+    /// Replaces a source's categories and items with what it lists now. Items it still lists keep
+    /// their rows. Episodes stay too: they're listed when their series is opened, not here.
+    pub fn store_catalog(&mut self, source_id: i64, catalog: &Catalog) {
+        let transaction = self.0.transaction().unwrap();
+        let generation: i64 = transaction
+            .query_row("SELECT coalesce(max(generation), 0) + 1 FROM items WHERE source_id = ?1", [source_id], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        transaction.execute("DELETE FROM categories WHERE source_id = ?1", [source_id]).unwrap();
+        {
+            let mut category = transaction
+                .prepare_cached("INSERT OR REPLACE INTO categories (source_id, kind, key, name) VALUES (?1, ?2, ?3, ?4)")
+                .unwrap();
+            for c in &catalog.categories {
+                category.execute(params![source_id, c.kind.as_str(), c.key, c.name]).unwrap();
+            }
+            let mut item = transaction.prepare_cached(UPSERT_ITEM).unwrap();
+            for (position, i) in catalog.items.iter().enumerate() {
+                let search = normalize(&i.title);
+                item.execute(params![
+                    source_id, i.kind.as_str(), i.key, i.category, None::<i64>,
+                    i.title, i.url, i.epg_id, search, position as i64, generation, i.logo
+                ])
+                .unwrap();
+            }
+        }
+        transaction
+            .execute(
+                "DELETE FROM items WHERE source_id = ?1 AND kind != 'episode' AND generation < ?2",
+                params![source_id, generation],
+            )
+            .unwrap();
+        transaction
+            .execute("UPDATE sources SET guide = ?2 WHERE id = ?1", params![source_id, catalog.guide.as_deref().unwrap_or("")])
+            .unwrap();
+        transaction.commit().unwrap();
+    }
+
+    /// Stores a series' episodes, in the order given.
+    pub fn store_episodes(&mut self, source_id: i64, series_id: i64, episodes: &[NewItem]) {
+        let transaction = self.0.transaction().unwrap();
+        {
+            let mut item = transaction.prepare_cached(UPSERT_ITEM).unwrap();
+            for (position, e) in episodes.iter().enumerate() {
+                let search = normalize(&e.title);
+                item.execute(params![
+                    source_id, Kind::Episode.as_str(), e.key, "", series_id,
+                    e.title, e.url, "", search, position as i64, 0, e.logo
+                ])
+                .unwrap();
+            }
+        }
+        transaction.commit().unwrap();
+    }
+
+    /// Replaces a source's TV guide.
+    pub fn store_guide(&mut self, source_id: i64, programs: &[Program]) {
+        let transaction = self.0.transaction().unwrap();
+        transaction.execute("DELETE FROM programs WHERE source_id = ?1", [source_id]).unwrap();
+        {
+            let mut program = transaction
+                .prepare_cached("INSERT INTO programs (source_id, epg_id, start, stop, title) VALUES (?1, ?2, ?3, ?4, ?5)")
+                .unwrap();
+            for p in programs {
+                program.execute(params![source_id, p.epg_id, p.start, p.stop, p.title]).unwrap();
+            }
+        }
+        transaction.commit().unwrap();
+    }
+
+    /// Adds a URL to the end of a playlist, titled by the URL until its stream reports a title.
+    pub fn add_video(&self, source_id: i64, url: &str) {
+        let position: i64 = self
+            .0
+            .query_row("SELECT coalesce(max(position), -1) + 1 FROM items WHERE source_id = ?1", [source_id], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let search = normalize(url);
+        self.0
+            .execute(UPSERT_ITEM, params![source_id, Kind::Video.as_str(), url, "", None::<i64>, url, url, "", search, position, 0, ""])
+            .unwrap();
+    }
+
+    /// Gives a playlist video still titled by its URL the title its stream reported.
+    pub fn learn_title(&self, url: &str, title: &str) {
+        self.0
+            .execute(
+                "UPDATE items SET title = ?2, search = ?3 WHERE kind = 'video' AND url = ?1 AND title = url",
+                params![url, title, normalize(title)],
+            )
+            .unwrap();
+    }
+
+    pub fn remove_item(&self, id: i64) {
+        self.0.execute("DELETE FROM items WHERE id = ?1", [id]).unwrap();
+    }
+
+    /// A source's categories of items of one kind, as keys and names, in the source's order.
+    pub fn categories(&self, source_id: i64, kind: Kind) -> Vec<(String, String)> {
+        let mut statement = self
+            .0
+            .prepare_cached("SELECT key, name FROM categories WHERE source_id = ?1 AND kind = ?2 ORDER BY rowid")
+            .unwrap();
+        let categories = statement.query_map(params![source_id, kind.as_str()], |row| Ok((row.get(0)?, row.get(1)?)));
+        categories.unwrap().map(Result::unwrap).collect()
+    }
+
+    /// A source's items that match `query`: of one kind, narrowed to a category if one is given,
+    /// or a series' episodes if a series is.
+    pub fn items(&self, source_id: i64, kind: Kind, category: Option<&str>, series: Option<i64>, query: &str) -> Vec<Item> {
+        // Episodes belong to their series, not to the category it's in.
+        let (kind, category) = series.map_or((kind, category), |_| (Kind::Episode, None));
+        self.select(
+            &format!(
+                "SELECT {ITEM} FROM items
+                 WHERE source_id = ?1 AND kind = ?2 AND (?3 IS NULL OR category = ?3)
+                     AND (?4 IS NULL OR series_id = ?4) AND search LIKE ?5
+                 ORDER BY position"
+            ),
+            params![source_id, kind.as_str(), category, series, like(query)],
+        )
+    }
+
+    pub fn favorites(&self, query: &str) -> Vec<Item> {
+        self.select(
+            &format!(
+                "SELECT {ITEM} FROM items JOIN favorites ON favorites.item_id = items.id
+                 WHERE search LIKE ?1 ORDER BY items.title"
+            ),
+            [like(query)],
+        )
+    }
+
+    /// The last hundred items watched, latest first.
+    pub fn recent(&self, query: &str) -> Vec<Item> {
+        self.select(
+            &format!(
+                "SELECT {ITEM} FROM items JOIN history ON history.item_id = items.id
+                 WHERE search LIKE ?1 ORDER BY history.watched DESC LIMIT 100"
+            ),
+            [like(query)],
+        )
+    }
+
+    pub fn toggle_favorite(&self, item_id: i64) {
+        let removed = self.0.execute("DELETE FROM favorites WHERE item_id = ?1", [item_id]).unwrap();
+        if removed == 0 {
+            self.0.execute("INSERT INTO favorites (item_id) VALUES (?1)", [item_id]).unwrap();
+        }
+    }
+
+    pub fn watched(&self, item_id: i64) {
+        self.0
+            .execute(
+                "INSERT INTO history (item_id, watched) VALUES (?1, ?2)
+                 ON CONFLICT (item_id) DO UPDATE SET watched = excluded.watched",
+                params![item_id, now()],
+            )
+            .unwrap();
+    }
+
+    /// The title of what's on a channel now, from its source's TV guide.
+    pub fn on_now(&self, source_id: i64, epg_id: &str) -> Option<String> {
+        self.0
+            .prepare_cached("SELECT title FROM programs WHERE source_id = ?1 AND epg_id = ?2 AND start <= ?3 AND stop > ?3")
+            .unwrap()
+            .query_row(params![source_id, epg_id, now()], |row| row.get(0))
+            .optional()
+            .unwrap()
+    }
+
+    fn select(&self, sql: &str, params: impl Params) -> Vec<Item> {
+        let mut statement = self.0.prepare_cached(sql).unwrap();
+        statement.query_map(params, item).unwrap().map(Result::unwrap).collect()
+    }
+}
+
+fn item(row: &Row) -> rusqlite::Result<Item> {
+    Ok(Item {
+        id: row.get(0)?,
+        source_id: row.get(1)?,
+        kind: Kind::parse(&row.get::<_, String>(2)?),
+        key: row.get(3)?,
+        title: row.get(4)?,
+        url: row.get(5)?,
+        epg_id: row.get(6)?,
+        logo: row.get(7)?,
+        favorite: row.get(8)?,
+    })
+}
+
+/// A `LIKE` pattern matching text that contains `query`, which went through `normalize`.
+fn like(query: &str) -> String {
+    format!("%{query}%")
+}
+
+/// Seconds since 1970.
+pub fn now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64
+}
+
+/// Folds the different ways the same text can be typed: letter case, the Arabic and Persian
+/// forms of ی and ک, and the zero-width non-joiner between parts of a Persian word.
+pub fn normalize(text: &str) -> String {
+    text.to_lowercase().replace('ي', "ی").replace('ك', "ک").replace('\u{200c}', "")
+}
+
+/// The player's folder in the platform's place for per-user app data.
+pub fn folder() -> PathBuf {
+    data_folder().join("player")
+}
+
+#[cfg(target_os = "linux")]
+fn data_folder() -> PathBuf {
+    std::env::var_os("XDG_DATA_HOME").map_or_else(|| home().join(".local/share"), PathBuf::from)
+}
+
+#[cfg(target_os = "macos")]
+fn data_folder() -> PathBuf {
+    home().join("Library/Application Support")
+}
+
+#[cfg(target_os = "windows")]
+fn data_folder() -> PathBuf {
+    PathBuf::from(std::env::var_os("APPDATA").unwrap())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn home() -> PathBuf {
+    PathBuf::from(std::env::var_os("HOME").unwrap())
+}
