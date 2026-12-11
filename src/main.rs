@@ -264,9 +264,17 @@ impl Player {
         let Some(item) = self.rows[row].item().cloned() else {
             return;
         };
+        // Xtream channels play as MPEG-TS, or as HLS when chosen in the settings.
+        let hls = item.kind == Kind::Live
+            && self.source(item.source_id).kind == SourceKind::Xtream
+            && self.db.setting(dialog::LIVE_FORMAT) == "hls";
+        let url = match item.url.strip_suffix(".ts") {
+            Some(stream) if hls => format!("{stream}.m3u8"),
+            _ => item.url.clone(),
+        };
         let mpv = &self.video.mpv;
         mpv.command(&["write-watch-later-config"]);
-        mpv.command(&["loadfile", &item.url, "replace"]);
+        mpv.command(&["loadfile", &url, "replace"]);
         if matches!(item.kind, Kind::Episode | Kind::Video) {
             for next in self.rows[row + 1..].iter().filter_map(Row::item) {
                 mpv.command(&["loadfile", &next.url, "append"]);
@@ -569,6 +577,7 @@ fn main() {
             KeyBinding::new("cmd-f", FocusSearch, Some("Player")),
             KeyBinding::new("escape", Escape, Some("AddDialog")),
             KeyBinding::new("escape", Escape, Some("Confirm")),
+            KeyBinding::new("escape", Escape, Some("Settings")),
         ]);
         // Closing the player quits, but closing a dialog over it doesn't.
         cx.on_window_closed(|cx, _| {

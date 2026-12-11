@@ -71,6 +71,13 @@ impl Player {
                     .loading(matches!(self.status, Some(Status::Loading(_))))
                     .on_click(cx.listener(move |this, _, _, cx| this.refresh(id, cx)))
             }))
+            .child(
+                Button::new("settings")
+                    .ghost()
+                    .icon(IconName::Settings)
+                    .tooltip("Settings")
+                    .on_click(|_, _, cx| dialog::settings(cx)),
+            )
     }
 
     /// The menu of playlists, with favorites and history above them, and what can be done with

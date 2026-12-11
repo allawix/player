@@ -8,6 +8,7 @@ use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::form::{Field, Form};
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
+use gpui_kit::component::radio::RadioGroup;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::{
@@ -303,6 +304,55 @@ impl Render for Confirm {
                             window.remove_window();
                         },
                     ))),
+            );
+        page(content, cx)
+    }
+}
+
+/// The setting for how Xtream channels play: empty for MPEG-TS, the default, or "hls".
+pub const LIVE_FORMAT: &str = "live_format";
+
+pub fn settings(cx: &mut App) {
+    let options = options("Settings", 440., cx);
+    gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| Settings { db: Db::open() })).detach();
+}
+
+/// The player's settings. Each change is saved at once, and applies from the next channel.
+struct Settings {
+    db: Db,
+}
+
+impl Render for Settings {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let hls = self.db.setting(LIVE_FORMAT) == "hls";
+        let format = RadioGroup::vertical("live-format")
+            .children(["MPEG-TS (recommended)", "HLS"])
+            .selected_index(Some(usize::from(hls)))
+            .on_change(cx.listener(|this, index: &usize, _, cx| {
+                this.db.set_setting(LIVE_FORMAT, if *index == 1 { "hls" } else { "" });
+                cx.notify();
+            }));
+        let content = v_flex()
+            .key_context("Settings")
+            .on_action(cx.listener(|_, _: &Escape, window, _| window.remove_window()))
+            .p_5()
+            .gap_4()
+            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Settings"))
+            .child(
+                Form::new().child(
+                    Field::new()
+                        .label("Live channels")
+                        .description(
+                            "How Xtream Codes channels play. MPEG-TS starts faster and is steadier; \
+                             HLS helps where a provider blocks or cuts TS streams.",
+                        )
+                        .child(format),
+                ),
+            )
+            .child(
+                h_flex()
+                    .justify_end()
+                    .child(Button::new("done").primary().label("Done").on_click(|_, window, _| window.remove_window())),
             );
         page(content, cx)
     }

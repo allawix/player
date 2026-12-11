@@ -73,7 +73,10 @@ CREATE TABLE IF NOT EXISTS history (
 
 /// Changes to the schema since its first version, each applied once, in order. SQLite's
 /// `user_version` counts how many a database has had.
-const MIGRATIONS: &[&str] = &["ALTER TABLE items ADD COLUMN logo TEXT NOT NULL DEFAULT ''"];
+const MIGRATIONS: &[&str] = &[
+    "ALTER TABLE items ADD COLUMN logo TEXT NOT NULL DEFAULT ''",
+    "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+];
 
 const UPSERT_ITEM: &str = "
 INSERT INTO items (source_id, kind, key, category, series_id, title, url, epg_id, search, position, generation, logo)
@@ -440,6 +443,22 @@ impl Db {
         if removed == 0 {
             self.0.execute("INSERT INTO favorites (item_id) VALUES (?1)", [item_id]).unwrap();
         }
+    }
+
+    /// A setting's value, or empty while it's left at its default.
+    pub fn setting(&self, key: &str) -> String {
+        let query = "SELECT value FROM settings WHERE key = ?1";
+        self.0.query_row(query, [key], |row| row.get(0)).unwrap_or_default()
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) {
+        self.0
+            .execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )
+            .unwrap();
     }
 
     pub fn watched(&self, item_id: i64) {
