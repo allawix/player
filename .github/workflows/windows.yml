@@ -4,6 +4,8 @@ name: Windows
 on:
   push:
     branches: [main]
+    # Only when the code changes, not for a README or the like.
+    paths: ['src/**', 'Cargo.*', '.github/workflows/windows.yml']
   workflow_dispatch:
 
 jobs:
@@ -11,7 +13,11 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
+      # Keeps the compiled dependencies between runs, even from a run that failed, so only the
+      # player itself compiles again.
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
       - name: Build
         run: cargo build --release
