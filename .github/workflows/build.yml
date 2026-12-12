@@ -6,7 +6,7 @@ on:
   push:
     branches: [main]
     # Only when the code changes, not for a README or the like.
-    paths: ['src/**', 'Cargo.*', '.cargo/**', '.github/workflows/build.yml']
+    paths: ['src/**', 'build.rs', 'resources/**', 'Cargo.*', '.cargo/**', '.github/workflows/build.yml']
   workflow_dispatch:
 
 jobs:
