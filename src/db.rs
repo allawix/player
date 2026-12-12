@@ -272,6 +272,7 @@ pub struct NewItem {
     pub season: i64,
 }
 
+#[derive(Clone)]
 pub struct Program {
     pub epg_id: String,
     pub start: i64,
@@ -602,16 +603,6 @@ impl Db {
             Ok(Program { epg_id: row.get(0)?, start: row.get(1)?, stop: row.get(2)?, title: row.get(3)? })
         });
         programs.unwrap().map(Result::unwrap).collect()
-    }
-
-    /// The title of what's on a channel now, from its source's TV guide.
-    pub fn on_now(&self, source_id: i64, epg_id: &str) -> Option<String> {
-        self.0
-            .prepare_cached("SELECT title FROM programs WHERE source_id = ?1 AND epg_id = ?2 AND start <= ?3 AND stop > ?3")
-            .unwrap()
-            .query_row(params![source_id, epg_id, now()], |row| row.get(0))
-            .optional()
-            .unwrap()
     }
 
     fn select(&self, sql: &str, params: impl Params) -> Vec<Item> {

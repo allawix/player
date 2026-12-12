@@ -2,7 +2,7 @@
 
 use crate::db::Kind;
 use crate::mpv::Mpv;
-use crate::ui::clock;
+use crate::ui::Text;
 use crate::{Next, Player, Previous, ToggleFullscreen, ToggleList, ToggleMute, TogglePause};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants};
@@ -11,14 +11,13 @@ use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::slider::Slider;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme, Selectable, Sizable, h_flex, v_flex};
-use gpui_kit::{Action, Anchor, Context, Div, FontWeight, PathPromptOptions, Window, div, prelude::*, px};
+use gpui_kit::{Action, Anchor, Context, Div, Entity, FontWeight, PathPromptOptions, Window, div, prelude::*, px};
 use std::sync::Arc;
 
 impl Player {
     pub(crate) fn controls(&self, cx: &Context<Self>) -> Div {
         let theme = cx.theme();
         let mpv = &self.video.mpv;
-        let (position, duration) = (mpv.number("time-pos"), mpv.number("duration"));
         let live = self.playing.as_ref().is_some_and(|item| item.kind == Kind::Live);
         // Movies and episodes can take audio and subtitles from files.
         let files = self.playing.as_ref().is_some_and(|item| matches!(item.kind, Kind::Movie | Kind::Episode));
@@ -33,14 +32,14 @@ impl Player {
         // The stream's full address, so it can be copied and opened elsewhere.
         let url = mpv.text("path");
 
-        let time = |text: String| div().w_16().flex_none().text_xs().text_color(theme.muted_foreground).child(text);
+        let time = |text: &Entity<Text>| div().w_16().flex_none().text_xs().text_color(theme.muted_foreground).child(text.clone());
         let seek = match live {
             true => h_flex().child(Tag::danger().xsmall().child("LIVE")),
             false => h_flex()
                 .gap_3()
-                .child(time(clock(position)))
+                .child(time(&self.position))
                 .child(Slider::new(&self.seek).flex_1())
-                .child(time(clock(duration)).flex().justify_end()),
+                .child(time(&self.length).flex().justify_end()),
         };
         // Tooltips open sideways: above the bar is the video, whose surface would cover them.
         let button = |id: &'static str, icon: IconName, tooltip: &'static str, action: &dyn Action| {

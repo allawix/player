@@ -560,16 +560,21 @@ impl Player {
         let last = self.last == Some(id);
         let now = crate::db::now();
         let programs = match item.kind {
-            Kind::Live => self.db.now_next(item.source_id, &item.epg_id),
+            Kind::Live => self.now_next(item),
             Kind::Video | Kind::Movie | Kind::Series | Kind::Episode => Vec::new(),
         };
         let on_now = programs.iter().find(|program| program.start <= now);
         let next = programs.iter().find(|program| program.start > now);
         let subtitle = on_now.map_or_else(|| self.subtitle(item), |program| program.title.clone());
-        // How far along the program on now is, or how much of the video was watched.
-        let progress = on_now
-            .map(|program| (now - program.start) as f64 / (program.stop - program.start).max(1) as f64)
-            .or(item.progress());
+        let progress = self.progress(item);
+        // What plays shows how far along it is as it plays, on a bar that draws itself.
+        let bar = match playing && (item.kind != Kind::Live || progress.is_some()) {
+            true => Some(self.played.clone().into_any_element()),
+            false => progress.map(|progress| {
+                let id = SharedString::from(format!("progress-{id}"));
+                Progress::new(id).value(progress as f32 * 100.).h_1().into_any_element()
+            }),
+        };
         let star = Button::new(SharedString::from(format!("star-{id}")))
             .ghost()
             .small()
@@ -599,13 +604,7 @@ impl Player {
                             .when(!subtitle.is_empty(), |text| {
                                 text.child(div().truncate().text_xs().text_color(theme.muted_foreground).child(subtitle))
                             })
-                            .children(progress.map(|progress| {
-                                Progress::new(SharedString::from(format!("progress-{id}")))
-                                    .value(progress as f32 * 100.)
-                                    .h_1()
-                                    .mt_1()
-                                    .max_w(px(240.))
-                            })),
+                            .children(bar.map(|bar| div().mt_1().max_w(px(240.)).child(bar))),
                     )
                     .children(next.filter(|_| wide).map(|program| {
                         div()

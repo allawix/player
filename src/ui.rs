@@ -5,9 +5,29 @@ use futures::{FutureExt, channel::oneshot, future::BoxFuture};
 use gpui_kit::assets::{Assets, icon_assets};
 use gpui_kit::http_client::{AsyncBody, HttpClient, Request, Response, Url, http::HeaderValue};
 use crate::db::{self, Details, Item};
+use gpui_kit::component::progress::Progress;
 use gpui_kit::component::{Theme, ThemeMode, ThemeRegistry};
-use gpui_kit::{App, AssetSource, SharedString, Window};
+use gpui_kit::{App, AssetSource, Context, IntoElement, Render, SharedString, Window};
 use std::borrow::Cow;
+
+/// Text that draws on its own, for what changes all the time, like the time, so that the rest
+/// of the window isn't drawn again with it.
+pub struct Text(pub SharedString);
+
+impl Render for Text {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.0.clone()
+    }
+}
+
+/// A progress bar that draws on its own, for what plays, which moves all the time.
+pub struct Bar(pub f32);
+
+impl Render for Bar {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Progress::new("played").value(self.0).h_1()
+    }
+}
 
 // Lucide icons the player uses beyond the ones GPUI Kit's components bring. Only these are
 // embedded, not the whole catalog.

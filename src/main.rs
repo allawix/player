@@ -14,7 +14,7 @@ mod tv;
 mod ui;
 mod video;
 
-use db::{Db, Item, Kind, Source, SourceKind};
+use db::{Db, Item, Kind, Program, Source, SourceKind};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Escape, InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
@@ -24,6 +24,8 @@ use gpui_kit::{
     Subscription, UniformListScrollHandle, Window, WindowBounds, WindowOptions, actions, div, point, prelude::*, px,
     size,
 };
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use video::Video;
@@ -87,6 +89,16 @@ struct Player {
     failed: Option<String>,
     /// The stream whose title was last looked at, so each is looked at once.
     titled: String,
+    /// What's on now and next on each channel drawn, by source and channel, read as each is first
+    /// drawn and kept until the guide changes or the minute turns.
+    guide: RefCell<HashMap<(i64, String), Vec<Program>>>,
+    /// What the window shows of mpv and the clock, besides the times: the window draws again when
+    /// it changes. The times draw themselves.
+    shown: (bool, bool, String, String, i64),
+    position: Entity<ui::Text>,
+    /// How far along what plays is, on its row.
+    played: Entity<ui::Bar>,
+    length: Entity<ui::Text>,
     search: Entity<InputState>,
     seek: Entity<SliderState>,
     volume: Entity<SliderState>,
@@ -179,6 +191,11 @@ impl Player {
             loading: Vec::new(),
             failed: None,
             titled: String::new(),
+            guide: RefCell::default(),
+            shown: Default::default(),
+            position: cx.new(|_| ui::Text("".into())),
+            played: cx.new(|_| ui::Bar(0.)),
+            length: cx.new(|_| ui::Text("".into())),
             search,
             seek,
             volume,
@@ -367,7 +384,7 @@ impl Player {
                 let programs = tv::short_guide(&source, &key, &epg_id)?;
                 Ok(db::write(move |db| db.store_channel_guide(source.id, &epg_id, &programs))?)
             };
-            self.run(status, job, |_, _| {}, cx);
+            self.run(status, job, |this, cx| this.guide_changed(cx), cx);
         }
         self.playing = Some(item);
         cx.notify();
@@ -484,7 +501,7 @@ impl Player {
             let guide = tv::guide(&source.guide)?;
             Ok(db::write(move |db| db.store_guide(source.id, &guide))?)
         };
-        self.run(status, job, |_, _| {}, cx);
+        self.run(status, job, |this, cx| this.guide_changed(cx), cx);
     }
 
     /// Asks, in a dialog, before removing a playlist and everything it has.
@@ -549,7 +566,6 @@ impl Player {
     /// item where it was left and saves where it is, moves the seek bar and volume to where mpv
     /// is, and saves the title that a playlist video's stream reports.
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.notify();
         let mpv = self.video.mpv.clone();
         let path = mpv.text("path");
         if path != self.path {
@@ -573,8 +589,29 @@ impl Player {
             self.seek.update(cx, |seek, cx| seek.set_value(percent / 100. * SEEK_STEPS, window, cx));
         }
         self.volume.update(cx, |slider, cx| slider.set_value(volume, window, cx));
+        for (text, time) in [(&self.position, "time-pos"), (&self.length, "duration")] {
+            text.update(cx, |text, cx| {
+                text.0 = ui::clock(mpv.number(time)).into();
+                cx.notify();
+            });
+        }
+
+        let played = self.playing.as_ref().and_then(|item| match item.kind {
+            Kind::Live => self.progress(item),
+            Kind::Video | Kind::Movie | Kind::Series | Kind::Episode => Some(f64::from(percent) / 100.),
+        });
+        self.played.update(cx, |bar, cx| {
+            bar.0 = played.unwrap_or_default() as f32 * 100.;
+            cx.notify();
+        });
 
         let title = mpv.text("media-title");
+        // The guide moves on with the minute, as what's on changes.
+        let shown = (mpv.flag("pause"), mpv.flag("mute"), title.clone(), path.clone(), db::now() / 60);
+        if shown != self.shown {
+            self.shown = shown;
+            self.guide_changed(cx);
+        }
         // mpv names a stream by its file name until the stream reports a real title.
         if path != self.titled && title != mpv.text("filename") {
             self.db.learn_title(&path, &title);
@@ -583,11 +620,41 @@ impl Player {
         }
     }
 
+    /// Forgets what's on each channel, to read it again, and draws the window again.
+    fn guide_changed(&mut self, cx: &mut Context<Self>) {
+        self.guide.get_mut().clear();
+        cx.notify();
+    }
+
+    /// What's on a channel now and next, up to two programs.
+    fn now_next(&self, item: &Item) -> Vec<Program> {
+        let key = (item.source_id, item.epg_id.clone());
+        let mut guide = self.guide.borrow_mut();
+        guide.entry(key).or_insert_with(|| self.db.now_next(item.source_id, &item.epg_id)).clone()
+    }
+
+    /// How far along an item is: the program on now for a channel, or how much of a video was
+    /// watched.
+    fn progress(&self, item: &Item) -> Option<f64> {
+        let now = db::now();
+        match item.kind {
+            Kind::Live => {
+                let on_now = self.now_next(item).into_iter().find(|program| program.start <= now)?;
+                Some((now - on_now.start) as f64 / (on_now.stop - on_now.start).max(1) as f64)
+            }
+            Kind::Video | Kind::Movie | Kind::Series | Kind::Episode => item.progress(),
+        }
+    }
+
     /// The line under an item's title: what's on now for a live channel, the address for a
     /// video, the year, genre and rating for a movie or series, and the time left for an episode.
     fn subtitle(&self, item: &Item) -> String {
+        let now = db::now();
         match item.kind {
-            Kind::Live => self.db.on_now(item.source_id, &item.epg_id).unwrap_or_default(),
+            Kind::Live => {
+                let on_now = self.now_next(item).into_iter().find(|program| program.start <= now);
+                on_now.map(|program| program.title).unwrap_or_default()
+            }
             Kind::Video => item.url.clone(),
             Kind::Movie | Kind::Series => ui::meta(&item.details),
             Kind::Episode => item.progress().map(|_| ui::left(item)).unwrap_or_default(),
