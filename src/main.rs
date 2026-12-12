@@ -155,6 +155,9 @@ impl Player {
         })
         .detach();
         media::start(window, cx);
+        // mpv ends with the player, as its window closes, rather than run on as the app exits.
+        // Nothing uses mpv after: what did belongs to the player.
+        cx.on_release(|this, _| this.video.close()).detach();
 
         let mut player = Self {
             video,

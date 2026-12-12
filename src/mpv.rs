@@ -53,6 +53,11 @@ impl Mpv {
         text
     }
 
+    /// Ends mpv, waiting for its playback and threads to stop. Nothing may use it after.
+    pub unsafe fn destroy(&self) {
+        unsafe { mpv_terminate_destroy(self.0) };
+    }
+
     /// Reads a yes/no property.
     pub fn flag(&self, name: &str) -> bool {
         let (name, mut value) = (CString::new(name).unwrap(), 0 as c_int);
@@ -76,6 +81,7 @@ unsafe extern "C" {
     fn mpv_get_property(mpv: *mut c_void, name: *const c_char, format: c_int, data: *mut c_void) -> c_int;
     fn mpv_get_property_string(mpv: *mut c_void, name: *const c_char) -> *mut c_char;
     fn mpv_free(data: *mut c_void);
+    fn mpv_terminate_destroy(mpv: *mut c_void);
 }
 
 /// The render API, for where mpv draws into a surface the player made (Wayland).
@@ -120,6 +126,7 @@ pub mod render {
         );
         pub fn mpv_render_context_update(ctx: *mut c_void) -> u64;
         pub fn mpv_render_context_render(ctx: *mut c_void, params: *mut RenderParam) -> c_int;
+        pub fn mpv_render_context_free(ctx: *mut c_void);
     }
 }
 

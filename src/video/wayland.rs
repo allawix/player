@@ -27,6 +27,7 @@ use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 enum Message {
     Frame,
     Resize(i32, i32),
+    Close,
 }
 
 pub fn open(display: *mut c_void, parent: *mut c_void) -> Video {
@@ -52,10 +53,11 @@ pub fn open(display: *mut c_void, parent: *mut c_void) -> Video {
 
     let mpv = Arc::new(Mpv::new(&[("vo", "libmpv")]));
     let (sender, receiver) = mpsc::channel();
-    thread::spawn({
+    let thread = thread::spawn({
         let (mpv, sender, surface, display) = (mpv.clone(), sender.clone(), surface.id(), display as usize);
         move || render(&mpv, display as *mut c_void, surface, sender, receiver)
     });
+    let close = sender.clone();
 
     Video {
         mpv,
@@ -67,6 +69,11 @@ pub fn open(display: *mut c_void, parent: *mut c_void) -> Video {
             viewport.set_destination(width as i32, height as i32);
             conn.flush().unwrap();
             sender.send(Message::Resize((width * scale) as i32, (height * scale) as i32)).unwrap();
+        }),
+        // The render thread frees its render context, as mpv requires before it ends.
+        release: Box::new(move || {
+            close.send(Message::Close).unwrap();
+            thread.join().unwrap();
         }),
     }
 }
@@ -107,6 +114,7 @@ fn render(mpv: &Mpv, display: *mut c_void, surface: ObjectId, sender: Sender<Mes
                 window.resize(w, h, 0, 0);
                 (width, height) = (w, h);
             }
+            Message::Close => break,
         }
         unsafe { render::mpv_render_context_update(mpv_context) };
         let mut fbo = render::OpenGlFbo { fbo: 0, w: width, h: height, internal_format: 0 };
@@ -119,6 +127,7 @@ fn render(mpv: &Mpv, display: *mut c_void, surface: ObjectId, sender: Sender<Mes
         unsafe { render::mpv_render_context_render(mpv_context, params.as_mut_ptr()) };
         egl.swap_buffers(egl_display, egl_surface).unwrap();
     }
+    unsafe { render::mpv_render_context_free(mpv_context) };
 }
 
 /// An opaque window surface that OpenGL can draw into.

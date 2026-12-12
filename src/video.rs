@@ -21,12 +21,20 @@ pub struct Video {
     /// Places the surface over the video area: its left and top edges, width and height in
     /// logical pixels, then the scale.
     resize: Box<dyn FnMut([f32; 4], f32)>,
+    /// Lets go of what mpv draws with, before mpv ends.
+    release: Box<dyn FnOnce()>,
 }
 
 impl Video {
     pub fn resize(&mut self, area: Bounds<Pixels>, scale: f32) {
         let (origin, size) = (area.origin, area.size);
         (self.resize)([origin.x.into(), origin.y.into(), size.width.into(), size.height.into()], scale);
+    }
+
+    /// Ends mpv for good, so that none of its threads outlive the app's windows and libraries.
+    pub fn close(&mut self) {
+        std::mem::replace(&mut self.release, Box::new(|| {}))();
+        unsafe { self.mpv.destroy() };
     }
 }
 

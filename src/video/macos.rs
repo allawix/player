@@ -20,5 +20,6 @@ pub fn open(window: &mut Window, cx: &mut App) -> Video {
         view: Some(native),
         // GPUI sizes native views itself, from where their element is laid out.
         resize: Box::new(|_, _| {}),
+        release: Box::new(|| {}),
     }
 }
