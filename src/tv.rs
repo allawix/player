@@ -2,6 +2,8 @@
 //! give categories and items, and both can name a TV guide in XMLTV format.
 
 use crate::db::{self, Catalog, Category, Details, Kind, NewItem, Program, Source, SourceKind};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use quick_xml::escape::resolve_predefined_entity;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
@@ -260,6 +262,21 @@ fn text(value: &Value) -> String {
         Value::Null => String::new(),
         other => other.to_string(),
     }
+}
+
+/// What's on a channel now and next, from an Xtream account's `get_short_epg`. The panel sends
+/// titles base64-encoded.
+pub fn short_guide(source: &Source, key: &str, epg_id: &str) -> Result<Vec<Program>> {
+    let guide = api(source, &format!("get_short_epg&stream_id={key}&limit=4"))?;
+    let time = |value: &Value| text(value).parse().unwrap_or_default();
+    let title = |value: &Value| STANDARD.decode(text(value)).ok().and_then(|title| String::from_utf8(title).ok());
+    let programs = array(&guide["epg_listings"]).iter().map(|program| Program {
+        epg_id: epg_id.to_string(),
+        start: time(&program["start_timestamp"]),
+        stop: time(&program["stop_timestamp"]),
+        title: title(&program["title"]).unwrap_or_default(),
+    });
+    Ok(programs.collect())
 }
 
 /// The programs of an XMLTV guide that haven't ended and start within two days, read as the

@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 futures = "0.3"
 # GPUI with its component library, on GPUI Fast, whose menus open above the window, and so
 # above the video.

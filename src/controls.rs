@@ -3,14 +3,14 @@
 use crate::db::Kind;
 use crate::mpv::Mpv;
 use crate::ui::clock;
-use crate::{Back, Next, Player, Previous, ToggleFullscreen, ToggleList, ToggleMute, TogglePause};
+use crate::{Next, Player, Previous, ToggleFullscreen, ToggleList, ToggleMute, TogglePause};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants};
 use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::slider::Slider;
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{ActiveTheme, Placement, Selectable, Sizable, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Selectable, Sizable, h_flex, v_flex};
 use gpui_kit::{Action, Anchor, Context, Div, FontWeight, Window, div, prelude::*, px};
 use std::sync::Arc;
 
@@ -21,8 +21,12 @@ impl Player {
         let (position, duration) = (mpv.number("time-pos"), mpv.number("duration"));
         let live = self.playing.as_ref().is_some_and(|item| item.kind == Kind::Live);
         let (muted, paused) = (mpv.flag("mute"), mpv.flag("pause"));
-        let title = Some(mpv.text("media-title")).filter(|title| !title.is_empty());
-        let title = title.or_else(|| self.playing.as_ref().map(|item| item.title.clone()));
+        // A playlist's name for what plays, but mpv's for a video added by its address, which
+        // names it better than the address does.
+        let title = self.playing.as_ref().map(|item| match item.kind {
+            Kind::Video => mpv.text("media-title"),
+            Kind::Live | Kind::Movie | Kind::Series | Kind::Episode => item.title.clone(),
+        });
         let on_now = self.playing.as_ref().map(|item| self.subtitle(item)).filter(|text| !text.is_empty());
         // The stream's full address, so it can be copied and opened elsewhere.
         let url = mpv.text("path");
@@ -37,8 +41,8 @@ impl Player {
                 .child(time(clock(duration)).flex().justify_end()),
         };
         // Tooltips open sideways: above the bar is the video, whose surface would cover them.
-        let button = |id: &'static str, icon: IconName, tooltip: &'static str, action: &dyn Action, side: Placement| {
-            Button::new(id).ghost().icon(icon).tooltip_with_action(tooltip, action, None).tooltip_placement(side)
+        let button = |id: &'static str, icon: IconName, tooltip: &'static str, action: &dyn Action| {
+            Button::new(id).ghost().icon(icon).tooltip_with_action(tooltip, action, None)
         };
 
         v_flex()
@@ -55,7 +59,7 @@ impl Player {
                 h_flex()
                     .gap_1()
                     .child(
-                        button("previous", IconName::SkipBack, "Previous", &Previous, Placement::Right)
+                        button("previous", IconName::SkipBack, "Previous", &Previous)
                             .on_click(cx.listener(|this, _, _, cx| this.zap(-1, cx))),
                     )
                     .child(
@@ -64,14 +68,13 @@ impl Player {
                             if paused { IconName::Play } else { IconName::Pause },
                             if paused { "Play" } else { "Pause" },
                             &TogglePause,
-                            Placement::Right,
                         )
                         .primary()
                         .rounded(ButtonRounded::Large)
                         .on_click(cx.listener(|this, _, _, _| this.video.mpv.command(&["cycle", "pause"]))),
                     )
                     .child(
-                        button("next", IconName::SkipForward, "Next", &Next, Placement::Right)
+                        button("next", IconName::SkipForward, "Next", &Next)
                             .on_click(cx.listener(|this, _, _, cx| this.zap(1, cx))),
                     )
                     .child(
@@ -115,7 +118,6 @@ impl Player {
                             .ghost()
                             .icon(IconName::Captions)
                             .tooltip("Audio and subtitles")
-                            .tooltip_placement(Placement::Left)
                             .dropdown_menu_with_anchor(Anchor::BottomRight, tracks_menu(self.video.mpv.clone())),
                     )
                     .child(
@@ -124,24 +126,20 @@ impl Player {
                             if muted { IconName::VolumeX } else { IconName::Volume2 },
                             "Mute",
                             &ToggleMute,
-                            Placement::Left,
                         )
                         .on_click(cx.listener(|this, _, _, _| this.toggle_mute())),
                     )
                     .child(Slider::new(&self.volume).w_24().flex_none().mr_2())
                     .child(
-                        button("fullscreen", IconName::Maximize, "Fullscreen", &ToggleFullscreen, Placement::Left)
+                        button("fullscreen", IconName::Maximize, "Fullscreen", &ToggleFullscreen)
                             .on_click(|_, window, _| window.toggle_fullscreen()),
                     )
                     .child(
-                        button("list", IconName::PanelLeft, "List", &ToggleList, Placement::Left)
+                        button("list", IconName::PanelLeft, "List", &ToggleList)
                             .selected(self.list)
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_list(cx))),
                     )
-                    .child(
-                        button("close", IconName::Close, "Close", &Back, Placement::Left)
-                            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
-                    ),
+,
             )
     }
 }

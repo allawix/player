@@ -443,6 +443,20 @@ impl Db {
         transaction.commit()
     }
 
+    /// Replaces what a source's TV guide has for one of its channels.
+    pub fn store_channel_guide(&mut self, source_id: i64, epg_id: &str, programs: &[Program]) -> rusqlite::Result<()> {
+        let transaction = self.write()?;
+        transaction.execute("DELETE FROM programs WHERE source_id = ?1 AND epg_id = ?2", params![source_id, epg_id])?;
+        {
+            let mut program = transaction
+                .prepare_cached("INSERT INTO programs (source_id, epg_id, start, stop, title) VALUES (?1, ?2, ?3, ?4, ?5)")?;
+            for p in programs {
+                program.execute(params![source_id, p.epg_id, p.start, p.stop, p.title])?;
+            }
+        }
+        transaction.commit()
+    }
+
     /// Adds a URL to the end of a playlist, titled by the URL until its stream reports a title.
     pub fn add_video(&self, source_id: i64, url: &str) {
         let position: i64 = self

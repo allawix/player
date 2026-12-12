@@ -352,6 +352,18 @@ impl Player {
         mpv.command(&["show-text", &item.title, "2500"]);
         self.db.watched(item.id);
         self.last = Some(item.id);
+        // An Xtream channel's own short guide, asked by its stream, says what's on it more surely
+        // and more freshly than the account's full TV guide does.
+        let source = self.source(item.source_id).clone();
+        if item.kind == Kind::Live && source.kind == SourceKind::Xtream && !item.epg_id.is_empty() {
+            let (key, epg_id) = (item.key.clone(), item.epg_id.clone());
+            let status = format!("Loading what's on {}…", item.title);
+            let job = move || {
+                let programs = tv::short_guide(&source, &key, &epg_id)?;
+                Ok(db::write(move |db| db.store_channel_guide(source.id, &epg_id, &programs))?)
+            };
+            self.run(status, job, |_, _| {}, cx);
+        }
         self.playing = Some(item);
         cx.notify();
     }
