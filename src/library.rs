@@ -82,15 +82,7 @@ impl Player {
                 h_flex()
                     .gap_1()
                     .p_2()
-                    .child(
-                        SidebarHeader::new()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Icon::new(source_icon(home.kind)).text_color(theme.primary))
-                            .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(home.name.clone()))
-                            .child(Icon::new(IconName::ChevronsUpDown).small().text_color(theme.muted_foreground))
-                            .dropdown_menu(self.playlists(cx)),
-                    )
+                    .child(self.playlist(cx))
                     .child(
                         Button::new("settings")
                             .ghost()
@@ -129,6 +121,19 @@ impl Player {
             .child(div().truncate().text_sm().child(name.to_string()))
             .on_click(cx.listener(move |this, _, window, cx| this.show_category(category.clone(), window, cx)))
             .into_any_element()
+    }
+
+    /// The playlist shown, which opens the menu of playlists.
+    fn playlist(&self, cx: &Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let home = self.source(self.home);
+        SidebarHeader::new()
+            .flex_1()
+            .min_w_0()
+            .child(Icon::new(source_icon(home.kind)).text_color(theme.primary))
+            .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(home.name.clone()))
+            .child(Icon::new(IconName::ChevronsUpDown).small().text_color(theme.muted_foreground))
+            .dropdown_menu(self.playlists(cx))
     }
 
     /// The menu of playlists, and what can be done with the one shown.
@@ -241,6 +246,7 @@ impl Player {
             .text_color(theme.sidebar_foreground)
             .border_r_1()
             .border_color(theme.sidebar_border)
+            .child(h_flex().px_2().pt_2().child(self.playlist(cx)))
             .child(
                 h_flex()
                     .h_12()
