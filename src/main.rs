@@ -17,13 +17,13 @@ use db::{Db, Item, Kind, Source, SourceKind};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Escape, InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
-use gpui_kit::component::{ActiveTheme, Theme, ThemeMode};
+use gpui_kit::component::ActiveTheme;
 use gpui_kit::{
     App, Bounds, Context, Entity, FocusHandle, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, ScrollEvent,
     Subscription, UniformListScrollHandle, Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, size,
 };
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use video::Video;
 
 actions!(
@@ -44,9 +44,9 @@ const SEEK_STEPS: f32 = 1000.;
 /// What the library shows.
 #[derive(Clone, PartialEq)]
 enum View {
-    /// A source's items of one kind, narrowed to a category, then to a series' episodes, each
-    /// with its key or id and its name for the way back.
-    Source { id: i64, kind: Kind, category: Option<(String, String)>, series: Option<(i64, String)> },
+    /// A source's items of one kind, narrowed to a category, with its key and its name for the
+    /// way back. A series or movie can be open: a series' episodes or a movie's page show.
+    Source { id: i64, kind: Kind, category: Option<(String, String)>, open: Option<Item> },
     Favorites,
     Recent,
 }
@@ -77,8 +77,17 @@ struct Player {
     sources: Vec<Source>,
     view: View,
     rows: Vec<Row>,
-    /// The item playing, as it was when picked.
+    /// The open series' seasons, and the one shown, if not the first.
+    seasons: Vec<i64>,
+    season: Option<i64>,
+    /// The item playing, as it was when it started.
     playing: Option<Item>,
+    /// The address mpv played when last looked at, to notice when it moves on in its queue.
+    path: String,
+    /// Where to resume the item that just started, once mpv knows its length.
+    resume: Option<f64>,
+    /// When the playing item's position was last saved.
+    saved: Instant,
     /// Whether the library is shown beside the video.
     sidebar: bool,
     status: Option<Status>,
@@ -97,11 +106,8 @@ struct Player {
 impl Player {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let video = video::open(window, cx);
-        // mpv remembers where each video was left here, and resumes it from there.
-        let watch_later = db::folder().join("watch_later");
-        video.mpv.command(&["set", "watch-later-dir", &watch_later.to_string_lossy()]);
-
         let db = Db::open();
+        ui::apply_theme(&db.setting(dialog::THEME), window, cx);
         let sources = load_sources(&db);
         let view = source_view(&sources[0]);
 
@@ -130,6 +136,10 @@ impl Player {
                 let (SliderEvent::Change(value) | SliderEvent::Release(value)) = event;
                 this.video.mpv.command(&["set", "volume", &value.start().to_string()]);
             }),
+            // The theme can follow the system's light or dark appearance.
+            cx.observe_window_appearance(window, |this, window, cx| {
+                ui::apply_theme(&this.db.setting(dialog::THEME), window, cx);
+            }),
         ];
 
         let focus = cx.focus_handle();
@@ -142,6 +152,13 @@ impl Player {
             }
         })
         .detach();
+        // Every hour, download again the lists and TV guides that are out of date.
+        cx.spawn(async move |this, cx| {
+            while this.update(cx, |this, cx| this.refresh_stale(cx)).is_ok() {
+                cx.background_executor().timer(Duration::from_secs(60 * 60)).await;
+            }
+        })
+        .detach();
 
         let mut player = Self {
             video,
@@ -149,7 +166,12 @@ impl Player {
             sources,
             view,
             rows: Vec::new(),
+            seasons: Vec::new(),
+            season: None,
             playing: None,
+            path: String::new(),
+            resume: None,
+            saved: Instant::now(),
             sidebar: true,
             status: None,
             titled: String::new(),
@@ -177,21 +199,34 @@ impl Player {
         Some(self.source(id))
     }
 
-    /// Fills the list for the current view and search.
+    /// Fills the list for the current view and search, and reads the open item again, since
+    /// its details may have just arrived.
     fn reload(&mut self, cx: &mut Context<Self>) {
         let query = db::normalize(self.search.read(cx).value().trim());
+        if let View::Source { open: Some(item), .. } = &mut self.view
+            && let Some(fresh) = self.db.item(item.id)
+        {
+            *item = fresh;
+        }
         let rows = |items: Vec<Item>| -> Vec<Row> { items.into_iter().map(Row::Item).collect() };
         self.rows = match &self.view {
             View::Favorites => rows(self.db.favorites(&query)),
             View::Recent => rows(self.db.recent(&query)),
+            // A movie's page has no list.
+            View::Source { open: Some(item), .. } if item.kind == Kind::Movie => Vec::new(),
+            View::Source { id, open: Some(series), .. } => {
+                self.seasons = self.db.seasons(series.id);
+                let season = self.season.or(self.seasons.first().copied()).unwrap_or_default();
+                rows(self.db.items(*id, Kind::Episode, None, Some((series.id, season)), &query))
+            }
             // A TV source opens on its categories, unless something is searched for.
-            View::Source { id, kind, category: None, series: None } if kind.has_categories() && query.is_empty() => {
+            View::Source { id, kind, category: None, .. } if kind.has_categories() && query.is_empty() => {
                 let categories = self.db.categories(*id, *kind);
                 categories.into_iter().map(|(key, name)| Row::Category { key, name }).collect()
             }
-            View::Source { id, kind, category, series } => {
+            View::Source { id, kind, category, .. } => {
                 let category = category.as_ref().map(|(key, _)| key.as_str());
-                rows(self.db.items(*id, *kind, category, series.as_ref().map(|(id, _)| *id), &query))
+                rows(self.db.items(*id, *kind, category, None, &query))
             }
         };
         cx.notify();
@@ -210,11 +245,11 @@ impl Player {
 
     fn open_kind(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
         if let View::Source { id, .. } = self.view {
-            self.show(View::Source { id, kind, category: None, series: None }, window, cx);
+            self.show(View::Source { id, kind, category: None, open: None }, window, cx);
         }
     }
 
-    /// Opens a category, or a series, or plays an item: whatever the row is.
+    /// Opens a category, a series or a movie, or plays an item: whatever the row is.
     fn activate(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
         match &self.rows[row] {
             Row::Category { key, name } => {
@@ -224,38 +259,59 @@ impl Player {
                 }
                 self.clear_search(window, cx);
             }
-            Row::Item(item) if item.kind == Kind::Series => {
-                let series = item.clone();
-                self.open_series(series, window, cx);
+            Row::Item(item) if matches!(item.kind, Kind::Series | Kind::Movie) => {
+                let item = item.clone();
+                self.open(item, window, cx);
             }
             Row::Item(_) => self.play(row, cx),
         }
     }
 
-    /// Lists a series' episodes. Providers list them one series at a time, so they're fetched
-    /// now, while any stored from before show.
-    fn open_series(&mut self, series: Item, window: &mut Window, cx: &mut Context<Self>) {
-        if let View::Source { series: open, .. } = &mut self.view {
-            *open = Some((series.id, series.title.clone()));
-        }
+    /// Opens a series, to list its episodes, or a movie's page. Providers give the episodes
+    /// and the full details one at a time, so they're fetched now, while any stored show.
+    fn open(&mut self, item: Item, window: &mut Window, cx: &mut Context<Self>) {
+        let source = self.source(item.source_id).clone();
+        let category = match &self.view {
+            View::Source { category, .. } => category.clone(),
+            View::Favorites | View::Recent => None,
+        };
+        self.view = View::Source { id: source.id, kind: item.kind, category, open: Some(item.clone()) };
+        self.season = None;
         self.clear_search(window, cx);
-        let source = self.source(series.source_id).clone();
-        let status = format!("Loading the episodes of {}…", series.title);
+        let status = format!("Loading {}…", item.title);
         let job = move |db: &mut Db| {
-            db.store_episodes(source.id, series.id, &tv::episodes(&source, &series.key)?);
+            match item.kind {
+                Kind::Series => {
+                    let (details, episodes) = tv::series(&source, &item.key)?;
+                    db.store_series(source.id, item.id, &details, &episodes);
+                }
+                _ => db.store_details(item.id, &tv::movie(&source, &item.key)?),
+            }
             Ok(())
         };
         self.run(status, job, |_, _| {}, cx);
     }
 
-    /// Goes up from a series to its category, or from a category to the categories.
+    fn show_season(&mut self, season: i64, cx: &mut Context<Self>) {
+        self.season = Some(season);
+        self.reload(cx);
+    }
+
+    /// Goes up from a series or movie to its category, or from a category to the categories.
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let View::Source { category, series, .. } = &mut self.view
-            && series.take().is_none()
+        if let View::Source { category, open, .. } = &mut self.view
+            && open.take().is_none()
         {
             *category = None;
         }
         self.clear_search(window, cx);
+    }
+
+    /// Plays the open movie.
+    fn play_open(&mut self, cx: &mut Context<Self>) {
+        if let View::Source { open: Some(item), .. } = &self.view {
+            self.start(item.clone(), &[], cx);
+        }
     }
 
     /// Plays the item in a row. Episodes and playlist videos queue the ones after them, so they
@@ -264,6 +320,15 @@ impl Player {
         let Some(item) = self.rows[row].item().cloned() else {
             return;
         };
+        let next = match item.kind {
+            Kind::Episode | Kind::Video => self.rows[row + 1..].iter().filter_map(Row::item).cloned().collect(),
+            Kind::Live | Kind::Movie | Kind::Series => Vec::new(),
+        };
+        self.start(item, &next, cx);
+    }
+
+    /// Plays an item, with others queued after it.
+    fn start(&mut self, item: Item, next: &[Item], cx: &mut Context<Self>) {
         // Xtream channels play as MPEG-TS, or as HLS when chosen in the settings.
         let hls = item.kind == Kind::Live
             && self.source(item.source_id).kind == SourceKind::Xtream
@@ -273,12 +338,9 @@ impl Player {
             _ => item.url.clone(),
         };
         let mpv = &self.video.mpv;
-        mpv.command(&["write-watch-later-config"]);
         mpv.command(&["loadfile", &url, "replace"]);
-        if matches!(item.kind, Kind::Episode | Kind::Video) {
-            for next in self.rows[row + 1..].iter().filter_map(Row::item) {
-                mpv.command(&["loadfile", &next.url, "append"]);
-            }
+        for next in next {
+            mpv.command(&["loadfile", &next.url, "append"]);
         }
         // Says what's on, as a TV does, which matters most in fullscreen, where nothing else does.
         mpv.command(&["show-text", &item.title, "2500"]);
@@ -306,14 +368,14 @@ impl Player {
 
     /// Changes the volume, from 0 to 100, and shows it on the video.
     fn change_volume(&self, change: f64) {
-        let volume = (self.video.mpv.number(c"volume") + change).clamp(0., 100.);
+        let volume = (self.video.mpv.number("volume") + change).clamp(0., 100.);
         self.video.mpv.command(&["set", "volume", &volume.to_string()]);
         self.video.mpv.command(&["show-text", &format!("Volume {volume:.0}%"), "1000"]);
     }
 
     fn toggle_mute(&self) {
         self.video.mpv.command(&["cycle", "mute"]);
-        let text = if self.video.mpv.flag(c"mute") { "Muted" } else { "Sound on" };
+        let text = if self.video.mpv.flag("mute") { "Muted" } else { "Sound on" };
         self.video.mpv.command(&["show-text", text, "1000"]);
     }
 
@@ -339,6 +401,20 @@ impl Player {
         self.view = source_view(self.source(id));
         self.reload(cx);
         self.refresh_guide(id, cx);
+    }
+
+    /// Downloads again each TV source's list that's a day old, and each TV guide that's half a
+    /// day old, such as after the player was closed for a while.
+    fn refresh_stale(&mut self, cx: &mut Context<Self>) {
+        let now = db::now();
+        let sources: Vec<Source> = self.sources.iter().filter(|source| source.kind != SourceKind::Playlist).cloned().collect();
+        for source in sources {
+            match (now - source.updated > 24 * 60 * 60, now - source.guide_updated > 12 * 60 * 60) {
+                (true, _) => self.refresh(source.id, cx),
+                (false, true) => self.refresh_guide(source.id, cx),
+                (false, false) => {}
+            }
+        }
     }
 
     /// Downloads a TV source again, then its TV guide.
@@ -428,33 +504,55 @@ impl Player {
         .detach();
     }
 
-    /// Follows playback: moves the seek bar and volume to where mpv is, and saves the title
-    /// that a playlist video's stream reports.
+    /// Follows playback: notices when mpv moves on to the next item in its queue, resumes an
+    /// item where it was left and saves where it is, moves the seek bar and volume to where mpv
+    /// is, and saves the title that a playlist video's stream reports.
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.notify();
         let mpv = &self.video.mpv;
-        let (percent, volume) = (mpv.number(c"percent-pos") as f32, mpv.number(c"volume") as f32);
+        let path = mpv.text("path");
+        if path != self.path {
+            self.path = path.clone();
+            if let Some(item) = self.db.item_by_url(&path) {
+                self.db.watched(item.id);
+                self.resume = item.progress().map(|_| item.position);
+                self.playing = Some(item);
+            }
+        }
+        let (position, duration) = (mpv.number("time-pos"), mpv.number("duration"));
+        if let Some(resume) = self.resume.filter(|_| duration > 0.) {
+            mpv.command(&["seek", &resume.to_string(), "absolute"]);
+            self.resume = None;
+        }
+        let playing = self.playing.as_ref().filter(|item| item.kind != Kind::Live && duration > 0.);
+        if let Some(item) = playing.filter(|_| self.saved.elapsed() > Duration::from_secs(10)) {
+            self.db.save_progress(item.id, position, duration);
+            self.saved = Instant::now();
+        }
+
+        let (percent, volume) = (mpv.number("percent-pos") as f32, mpv.number("volume") as f32);
         if !self.seeking {
             self.seek.update(cx, |seek, cx| seek.set_value(percent / 100. * SEEK_STEPS, window, cx));
         }
         self.volume.update(cx, |slider, cx| slider.set_value(volume, window, cx));
 
-        let path = mpv.text(c"path");
-        let title = mpv.text(c"media-title");
+        let title = mpv.text("media-title");
         // mpv names a stream by its file name until the stream reports a real title.
-        if path != self.titled && title != mpv.text(c"filename") {
+        if path != self.titled && title != mpv.text("filename") {
             self.db.learn_title(&path, &title);
             self.titled = path;
             self.reload(cx);
         }
     }
 
-    /// The line under an item's title: what's on now for a live channel, the address for a video.
+    /// The line under an item's title: what's on now for a live channel, the address for a
+    /// video, the year, genre and rating for a movie or series, and the time left for an episode.
     fn subtitle(&self, item: &Item) -> String {
         match item.kind {
             Kind::Live => self.db.on_now(item.source_id, &item.epg_id).unwrap_or_default(),
             Kind::Video => item.url.clone(),
-            Kind::Movie | Kind::Series | Kind::Episode => String::new(),
+            Kind::Movie | Kind::Series => ui::meta(&item.details),
+            Kind::Episode => item.progress().map(|_| ui::left(item)).unwrap_or_default(),
         }
     }
 }
@@ -537,7 +635,7 @@ fn source_icon(kind: SourceKind) -> IconName {
 
 /// The view a source opens on: its first kind of item, at the top.
 fn source_view(source: &Source) -> View {
-    View::Source { id: source.id, kind: source.kind.kinds()[0], category: None, series: None }
+    View::Source { id: source.id, kind: source.kind.kinds()[0], category: None, open: None }
 }
 
 /// The stored sources, making an empty playlist first if there are none, so there's always one.
@@ -556,7 +654,6 @@ fn main() {
     let app = gpui_kit::application().with_assets(ui::Icons).with_http_client(Arc::new(ui::Http));
     app.run(|cx: &mut App| {
         gpui_kit::init(cx);
-        Theme::change(ThemeMode::Dark, None, cx);
 
         // Playback keys work everywhere except while typing in a text box.
         let player = Some("Player && !Input");
@@ -578,6 +675,8 @@ fn main() {
             KeyBinding::new("escape", Escape, Some("AddDialog")),
             KeyBinding::new("escape", Escape, Some("Confirm")),
             KeyBinding::new("escape", Escape, Some("Settings")),
+            KeyBinding::new("escape", Escape, Some("Tracks")),
+            KeyBinding::new("escape", Escape, Some("Info")),
         ]);
         // Closing the player quits, but closing a dialog over it doesn't.
         cx.on_window_closed(|cx, _| {

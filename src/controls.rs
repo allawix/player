@@ -15,14 +15,14 @@ impl Player {
     pub(crate) fn controls(&self, cx: &Context<Self>) -> Div {
         let theme = cx.theme();
         let mpv = &self.video.mpv;
-        let (position, duration) = (mpv.number(c"time-pos"), mpv.number(c"duration"));
+        let (position, duration) = (mpv.number("time-pos"), mpv.number("duration"));
         let live = self.playing.as_ref().is_some_and(|item| item.kind == Kind::Live);
-        let (muted, paused) = (mpv.flag(c"mute"), mpv.flag(c"pause"));
-        let title = Some(mpv.text(c"media-title")).filter(|title| !title.is_empty());
+        let (muted, paused) = (mpv.flag("mute"), mpv.flag("pause"));
+        let title = Some(mpv.text("media-title")).filter(|title| !title.is_empty());
         let title = title.or_else(|| self.playing.as_ref().map(|item| item.title.clone()));
         let on_now = self.playing.as_ref().map(|item| self.subtitle(item)).filter(|text| !text.is_empty());
         // The stream's full address, so it can be copied and opened elsewhere.
-        let url = mpv.text(c"path");
+        let url = mpv.text("path");
 
         let time = |text: String| div().w_16().flex_none().text_xs().text_color(theme.muted_foreground).child(text);
         let seek = match live {
@@ -106,6 +106,14 @@ impl Player {
                                         .child(Clipboard::new("copy-url").value(url).tooltip("Copy address").xsmall()),
                                 )
                             }),
+                    )
+                    .child(
+                        Button::new("tracks")
+                            .ghost()
+                            .icon(IconName::Captions)
+                            .tooltip("Audio and subtitles")
+                            .tooltip_placement(Placement::Left)
+                            .on_click(cx.listener(|this, _, _, cx| crate::dialog::tracks(this.video.mpv.clone(), cx))),
                     )
                     .child(
                         button(

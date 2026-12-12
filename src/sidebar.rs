@@ -2,7 +2,7 @@
 //! box and list.
 
 use crate::db::{Item, Kind, SourceKind};
-use crate::{Player, Row, SIDEBAR, Status, View, dialog, source_icon, source_view};
+use crate::{Player, Row, SIDEBAR, Status, View, dialog, source_icon, source_view, ui};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::avatar::Avatar;
@@ -13,17 +13,23 @@ use gpui_kit::component::list::ListItem;
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::sidebar::SidebarHeader;
+use gpui_kit::component::progress::Progress;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, ClickEvent, ClipboardItem, Context, Div, FontWeight, SharedString, WeakEntity, Window, div,
+    AnyElement, App, ClickEvent, ClipboardItem, Context, Div, FontWeight, SharedString, WeakEntity, Window, div,
     prelude::*, px, uniform_list,
 };
 use std::ops::Range;
 
 /// Height of each row in the list, in logical pixels.
 const ROW: f32 = 52.;
+/// The poster grid: posters on each line, the width of each, with its padding, and the height
+/// of a line, with the poster's and its title's.
+const COLUMNS: usize = 3;
+const CELL: f32 = 112.;
+const GRID_LINE: f32 = 8. + (CELL - 8.) * 1.5 + 4. + 32. + 8.;
 
 impl Player {
     pub(crate) fn sidebar(&self, cx: &Context<Self>) -> Div {
@@ -50,7 +56,7 @@ impl Player {
             View::Favorites => (IconName::StarFill, "Favorites".to_string()),
             View::Recent => (IconName::Clock, "Recent".to_string()),
         };
-        let tv = self.current().filter(|source| source.kind != SourceKind::Playlist).map(|source| source.id);
+        let tv = self.current().filter(|source| source.kind != SourceKind::Playlist);
         h_flex()
             .gap_1()
             .p_2()
@@ -63,11 +69,12 @@ impl Player {
                     .child(Icon::new(IconName::ChevronsUpDown).small().text_color(cx.theme().muted_foreground))
                     .dropdown_menu(self.library(cx)),
             )
-            .children(tv.map(|id| {
+            .children(tv.map(|source| {
+                let id = source.id;
                 Button::new("refresh")
                     .ghost()
                     .icon(IconName::RefreshCw)
-                    .tooltip("Refresh")
+                    .tooltip(format!("Refresh · updated {}", ui::ago(source.updated).to_lowercase()))
                     .loading(matches!(self.status, Some(Status::Loading(_))))
                     .on_click(cx.listener(move |this, _, _, cx| this.refresh(id, cx)))
             }))
@@ -87,6 +94,7 @@ impl Player {
         let view = self.view.clone();
         let sources: Vec<_> = self.sources.iter().map(|source| (source.id, source.name.clone(), source.kind)).collect();
         let current = self.current().map(|source| (source.id, source.name.clone()));
+        let tv = self.current().filter(|source| source.kind != SourceKind::Playlist).cloned();
         move |menu, _, _| {
             let show = |view: View| {
                 let player = player.clone();
@@ -132,6 +140,11 @@ impl Player {
                 .item(PopupMenuItem::new("Add playlist…").icon(IconName::Plus).on_click(move |_, _, cx| {
                     dialog::add(adder.clone(), cx);
                 }))
+                .when_some(tv.clone(), |menu, source| {
+                    menu.item(PopupMenuItem::new("Playlist info…").icon(IconName::Info).on_click(move |_, _, cx| {
+                        dialog::info(source.clone(), cx);
+                    }))
+                })
                 .when_some(current.clone(), |menu, (id, name)| {
                     let remover = player.clone();
                     menu.item(PopupMenuItem::new(format!("Remove “{name}”…")).icon(IconName::Trash).danger().on_click(
@@ -143,9 +156,14 @@ impl Player {
         }
     }
 
-    /// A playlist's tabs, search and list, or favorites' or history's.
+    /// A playlist's tabs, search and list, or favorites' or history's, or a movie's page.
     fn browser(&self, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
+        if let View::Source { open: Some(movie), .. } = &self.view
+            && movie.kind == Kind::Movie
+        {
+            return self.movie(movie, cx);
+        }
         let kinds = self.current().map_or(&[][..], |source| source.kind.kinds());
         let open = match self.view {
             View::Source { kind, .. } => kinds.iter().position(|shown| *shown == kind),
@@ -158,9 +176,86 @@ impl Player {
             .selected_index(open.unwrap_or_default())
             .on_click(cx.listener(move |this, index: &usize, window, cx| this.open_kind(kinds[*index], window, cx)));
 
-        // Where in the playlist the list is, with the way back, and how much it holds.
+        let series = match &self.view {
+            View::Source { open: Some(series), .. } => Some(series),
+            View::Source { .. } | View::Favorites | View::Recent => None,
+        };
+        let query = self.search.read(cx).value();
+        let empty = match (&self.view, query.trim().is_empty()) {
+            (_, false) => format!("Nothing matches “{}”", query.trim()),
+            (View::Favorites, true) => "Star channels, movies and series to keep them here".into(),
+            (View::Recent, true) => "What you watch shows up here".into(),
+            (View::Source { kind: Kind::Video, .. }, true) => {
+                "Paste a video's URL in the search box and press Enter to add it".into()
+            }
+            (View::Source { .. }, true) => "Nothing here yet".into(),
+        };
+        // Movies and series show as a grid of posters, everything else as a list.
+        let grid = matches!(self.view, View::Source { kind: Kind::Movie | Kind::Series, open: None, .. })
+            && matches!(self.rows.first(), Some(Row::Item(_)));
+        let list = match (self.rows.is_empty(), grid) {
+            (true, _) => Empty::new()
+                .m_3()
+                .header(
+                    EmptyHeader::new()
+                        .media(EmptyMedia::new().with_variant(EmptyMediaVariant::Icon).child(Icon::new(IconName::Search)))
+                        .description(EmptyDescription::new().child(empty)),
+                )
+                .into_any_element(),
+            // Only the rows in view are built, so lists of thousands stay fast.
+            (false, false) => self.scrolling(
+                uniform_list(
+                    "rows",
+                    self.rows.len(),
+                    cx.processor(|this, rows: Range<usize>, _, cx| rows.map(|index| this.row(index, cx)).collect()),
+                ),
+            ),
+            (false, true) => self.scrolling(
+                uniform_list(
+                    "grid",
+                    self.rows.len().div_ceil(COLUMNS),
+                    cx.processor(|this, lines: Range<usize>, _, cx| {
+                        lines.map(|line| this.grid_line(line * COLUMNS, cx)).collect()
+                    }),
+                ),
+            ),
+        };
+
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .when(kinds.len() > 1, |browser| browser.child(div().px_3().pb_2().child(tabs)))
+            .child(
+                div().px_3().pb_2().child(
+                    Input::new(&self.search)
+                        .small()
+                        .cleanable(true)
+                        .prefix(Icon::new(IconName::Search).small().text_color(theme.muted_foreground)),
+                ),
+            )
+            .child(self.nav(cx))
+            .children(series.map(|series| self.details(series, cx)))
+            .children(self.status(cx))
+            .child(list)
+            .into_any_element()
+    }
+
+    /// A list that fills the rest of the library, with a scrollbar.
+    fn scrolling(&self, list: gpui_kit::UniformList) -> AnyElement {
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .child(list.track_scroll(&self.scroll).size_full().px_2().pb_2())
+            .vertical_scrollbar(&self.scroll)
+            .into_any_element()
+    }
+
+    /// Where in the playlist the list is, with the way back, an open series' seasons, and how
+    /// much the list holds.
+    fn nav(&self, cx: &Context<Self>) -> Div {
         let crumb = match &self.view {
-            View::Source { series: Some((_, title)), .. } => Some(title.clone()),
+            View::Source { open: Some(item), .. } => Some(item.title.clone()),
             View::Source { category: Some((_, name)), .. } => Some(name.clone()),
             View::Source { .. } | View::Favorites | View::Recent => None,
         };
@@ -170,7 +265,26 @@ impl Player {
             (View::Recent, _) => "Recently watched",
             (View::Source { kind, .. }, _) => kind.label(),
         };
-        let nav = h_flex()
+        let series = matches!(self.view, View::Source { open: Some(_), .. });
+        let season = self.season.or(self.seasons.first().copied()).unwrap_or_default();
+        let seasons = self.seasons.clone();
+        let player = cx.weak_entity();
+        let season_menu = Button::new("season")
+            .ghost()
+            .small()
+            .label(format!("Season {season}"))
+            .dropdown_caret(true)
+            .dropdown_menu(move |menu, _, _| {
+                seasons.iter().fold(menu, |menu, &shown| {
+                    let player = player.clone();
+                    menu.item(PopupMenuItem::new(format!("Season {shown}")).checked(shown == season).on_click(
+                        move |_, _, cx| {
+                            player.update(cx, |this, cx| this.show_season(shown, cx)).ok();
+                        },
+                    ))
+                })
+            });
+        h_flex()
             .h_8()
             .px_3()
             .gap_1()
@@ -181,20 +295,27 @@ impl Player {
                     .flex_1()
                     .min_w_0()
                     .gap_1()
-                    .child(
-                        Button::new("back")
-                            .ghost()
-                            .small()
-                            .icon(IconName::ChevronLeft)
-                            .tooltip("Back")
-                            .on_click(cx.listener(|this, _, window, cx| this.back(window, cx))),
-                    )
+                    .child(self.back_button(cx))
                     .child(div().min_w_0().truncate().child(crumb)),
                 None => h_flex().flex_1().child(place),
             })
-            .child(div().text_xs().text_color(theme.muted_foreground).child(self.rows.len().to_string()));
+            .when(series && self.seasons.len() > 1, |nav| nav.child(season_menu))
+            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(self.rows.len().to_string()))
+    }
 
-        let status = self.status.as_ref().map(|status| match status {
+    fn back_button(&self, cx: &Context<Self>) -> Button {
+        Button::new("back")
+            .ghost()
+            .small()
+            .icon(IconName::ChevronLeft)
+            .tooltip("Back")
+            .on_click(cx.listener(|this, _, window, cx| this.back(window, cx)))
+    }
+
+    /// What a download is doing, or why it failed.
+    fn status(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let theme = cx.theme();
+        self.status.as_ref().map(|status| match status {
             Status::Loading(text) => h_flex()
                 .mx_3()
                 .mb_2()
@@ -214,62 +335,127 @@ impl Player {
                     },
                 )))
                 .into_any_element(),
-        });
+        })
+    }
 
-        let query = self.search.read(cx).value();
-        let empty = match (&self.view, query.trim().is_empty()) {
-            (_, false) => format!("Nothing matches “{}”", query.trim()),
-            (View::Favorites, true) => "Star channels, movies and series to keep them here".into(),
-            (View::Recent, true) => "What you watch shows up here".into(),
-            (View::Source { kind: Kind::Video, .. }, true) => {
-                "Paste a video's URL in the search box and press Enter to add it".into()
-            }
-            (View::Source { .. }, true) => "Nothing here yet".into(),
-        };
-        let list = match self.rows.is_empty() {
-            true => Empty::new()
-                .m_3()
-                .header(
-                    EmptyHeader::new()
-                        .media(EmptyMedia::new().with_variant(EmptyMediaVariant::Icon).child(Icon::new(IconName::Search)))
-                        .description(EmptyDescription::new().child(empty)),
-                )
-                .into_any_element(),
-            // Only the rows in view are built, so lists of thousands stay fast.
-            false => div()
-                .relative()
-                .flex_1()
-                .min_h_0()
-                .child(
-                    uniform_list(
-                        "rows",
-                        self.rows.len(),
-                        cx.processor(|this, rows: Range<usize>, _, cx| rows.map(|index| this.row(index, cx)).collect()),
-                    )
-                    .track_scroll(&self.scroll)
-                    .size_full()
-                    .px_2()
-                    .pb_2(),
-                )
-                .vertical_scrollbar(&self.scroll)
-                .into_any_element(),
-        };
+    /// A series' poster, year, genre, rating and plot, above its episodes.
+    fn details(&self, series: &Item, cx: &Context<Self>) -> Div {
+        let theme = cx.theme();
+        h_flex()
+            .items_start()
+            .gap_3()
+            .mx_3()
+            .mb_2()
+            .child(poster(series, 72., cx))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(ui::meta(&series.details)))
+                    .child(div().text_xs().line_clamp(6).child(series.details.plot.clone())),
+            )
+    }
 
+    /// A movie's page: its poster, details and plot, with buttons to play it and star it.
+    fn movie(&self, movie: &Item, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let id = movie.id;
+        let play = match movie.progress() {
+            Some(_) => format!("Resume · {}", ui::left(movie)),
+            None => "Play".into(),
+        };
         v_flex()
+            .id("movie")
             .flex_1()
             .min_h_0()
-            .when(kinds.len() > 1, |browser| browser.child(div().px_3().pb_2().child(tabs)))
+            .overflow_y_scrollbar()
             .child(
-                div().px_3().pb_2().child(
-                    Input::new(&self.search)
-                        .small()
-                        .cleanable(true)
-                        .prefix(Icon::new(IconName::Search).small().text_color(theme.muted_foreground)),
-                ),
+                h_flex()
+                    .h_8()
+                    .px_3()
+                    .gap_1()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(self.back_button(cx))
+                    .child(div().min_w_0().truncate().child(Kind::Movie.label())),
             )
-            .child(nav)
-            .children(status)
-            .child(list)
+            .children(self.status(cx))
+            .child(
+                v_flex()
+                    .items_center()
+                    .gap_3()
+                    .px_5()
+                    .pb_5()
+                    .child(poster(movie, 180., cx))
+                    .child(div().text_lg().text_center().font_weight(FontWeight::SEMIBOLD).child(movie.title.clone()))
+                    .child(div().text_sm().text_color(theme.muted_foreground).child(ui::meta(&movie.details)))
+                    .children(movie.progress().map(|progress| {
+                        Progress::new("movie-progress").value(progress as f32 * 100.).w_full().h_1()
+                    }))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(
+                                Button::new("play-movie")
+                                    .primary()
+                                    .flex_1()
+                                    .icon(IconName::Play)
+                                    .label(play)
+                                    .on_click(cx.listener(|this, _, _, cx| this.play_open(cx))),
+                            )
+                            .child(
+                                Button::new("star-movie")
+                                    .outline()
+                                    .icon(if movie.favorite { IconName::StarFill } else { IconName::Star })
+                                    .tooltip(if movie.favorite { "Remove from favorites" } else { "Add to favorites" })
+                                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_favorite(id, cx))),
+                            ),
+                    )
+                    .child(div().w_full().text_sm().child(movie.details.plot.clone())),
+            )
+            .into_any_element()
+    }
+
+    /// A line of the poster grid: the items from `first` on, as many as fit.
+    fn grid_line(&self, first: usize, cx: &Context<Self>) -> AnyElement {
+        let last = (first + COLUMNS).min(self.rows.len());
+        h_flex().h(px(GRID_LINE)).items_start().gap_2().children((first..last).map(|index| self.cell(index, cx))).into_any_element()
+    }
+
+    /// One poster of the grid, with its title, how much of it was watched, and its menu.
+    fn cell(&self, index: usize, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let Row::Item(item) = &self.rows[index] else {
+            return div().into_any_element();
+        };
+        v_flex()
+            .id(SharedString::from(format!("cell-{}", item.id)))
+            .w(px(CELL))
+            .gap_1()
+            .p_1()
+            .rounded(theme.radius)
+            .cursor_pointer()
+            .hover(|cell| cell.bg(theme.list_hover))
+            .child(
+                div()
+                    .relative()
+                    .child(poster(item, CELL - 8., cx))
+                    .children(item.favorite.then(|| {
+                        div().absolute().top_1().right_1().child(Icon::new(IconName::StarFill).small().text_color(theme.warning))
+                    }))
+                    .children(item.progress().map(|progress| {
+                        div().absolute().bottom_1().left_1().right_1().child(
+                            Progress::new(SharedString::from(format!("progress-{}", item.id)))
+                                .value(progress as f32 * 100.)
+                                .h_1(),
+                        )
+                    })),
+            )
+            .child(div().h_8().text_xs().line_clamp(2).child(item.title.clone()))
+            .on_click(cx.listener(move |this, _, window, cx| this.activate(index, window, cx)))
+            .context_menu(item_menu(cx.weak_entity(), item.clone()))
             .into_any_element()
     }
 
@@ -322,7 +508,13 @@ impl Player {
                                     .child(div().truncate().text_sm().child(item.title.clone()))
                                     .when(!subtitle.is_empty(), |text| {
                                         text.child(div().truncate().text_xs().text_color(theme.muted_foreground).child(subtitle))
-                                    }),
+                                    })
+                                    .children(item.progress().map(|progress| {
+                                        Progress::new(SharedString::from(format!("progress-{id}")))
+                                            .value(progress as f32 * 100.)
+                                            .h_1()
+                                            .mt_1()
+                                    })),
                             )
                             .when(playing, |row| row.child(Icon::new(IconName::Volume2).small().text_color(theme.primary)))
                             .child(star),
@@ -363,4 +555,14 @@ fn item_menu(
             ))
         })
     }
+}
+
+/// An item's poster, at a width, in the shape of a film poster, or its initials while it has none.
+fn poster(item: &Item, width: f32, cx: &App) -> Avatar {
+    Avatar::new()
+        .name(item.title.clone())
+        .when(!item.logo.is_empty(), |poster| poster.src(item.logo.clone()))
+        .w(px(width))
+        .h(px(width * 1.5))
+        .rounded(cx.theme().radius)
 }

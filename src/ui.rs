@@ -1,15 +1,17 @@
 //! What the player adds to GPUI Kit: the icons it uses beyond the kit's own, an HTTP client so
-//! pictures on the web load, and time formatting.
+//! pictures on the web load, the theme setting, and text for times and details.
 
 use futures::{FutureExt, channel::oneshot, future::BoxFuture};
 use gpui_kit::assets::{Assets, icon_assets};
 use gpui_kit::http_client::{AsyncBody, HttpClient, Request, Response, Url, http::HeaderValue};
-use gpui_kit::{AssetSource, SharedString};
+use crate::db::{self, Details, Item};
+use gpui_kit::component::{Theme, ThemeMode};
+use gpui_kit::{App, AssetSource, SharedString, Window};
 use std::borrow::Cow;
 
 // Lucide icons the player uses beyond the ones GPUI Kit's components bring. Only these are
 // embedded, not the whole catalog.
-icon_assets!(Extra, [SkipBack, SkipForward, Volume2, VolumeX, Trash, Tv, ListVideo, Clock]);
+icon_assets!(Extra, [SkipBack, SkipForward, Volume2, VolumeX, Trash, Tv, ListVideo, Clock, Captions]);
 
 /// The icons: the player's extras, then GPUI Kit's own.
 pub struct Icons;
@@ -64,5 +66,38 @@ pub fn clock(seconds: f64) -> String {
     match hours {
         0 => format!("{minutes}:{seconds:02}"),
         hours => format!("{hours}:{minutes:02}:{seconds:02}"),
+    }
+}
+
+/// Applies the theme setting: "light", "dark", or empty to follow the system.
+pub fn apply_theme(setting: &str, window: &mut Window, cx: &mut App) {
+    match setting {
+        "light" => Theme::change(ThemeMode::Light, Some(window), cx),
+        "dark" => Theme::change(ThemeMode::Dark, Some(window), cx),
+        _ => Theme::sync_system_appearance(Some(window), cx),
+    }
+}
+
+/// A movie's or series' year, genre and rating, as in `2021 · Drama · ★ 7.4`.
+pub fn meta(details: &Details) -> String {
+    let rating = Some(&details.rating).filter(|rating| !rating.is_empty()).map(|rating| format!("★ {rating}"));
+    let parts = [Some(details.year.clone()), Some(details.genre.clone()), rating];
+    parts.into_iter().flatten().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ")
+}
+
+/// How much of a started item is left, as in `12 min left`.
+pub fn left(item: &Item) -> String {
+    format!("{} min left", ((item.duration - item.position) / 60.).ceil())
+}
+
+/// How long ago a time in seconds since 1970 was, as in `3 hours ago`, or `Never` for 0.
+pub fn ago(time: i64) -> String {
+    let minutes = (db::now() - time) / 60;
+    match (time, minutes) {
+        (0, _) => "Never".into(),
+        (_, 0) => "Just now".into(),
+        (_, 1..60) => format!("{minutes} min ago"),
+        (_, 60..1440) => format!("{} h ago", minutes / 60),
+        _ => format!("{} days ago", minutes / 1440),
     }
 }

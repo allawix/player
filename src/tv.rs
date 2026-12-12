@@ -1,7 +1,7 @@
 //! TV sources, downloaded into the database's shapes: IPTV lists (M3U) and Xtream Codes accounts
 //! give categories and items, and both can name a TV guide in XMLTV format.
 
-use crate::db::{self, Catalog, Category, Kind, NewItem, Program, Source, SourceKind};
+use crate::db::{self, Catalog, Category, Details, Kind, NewItem, Program, Source, SourceKind};
 use quick_xml::escape::resolve_predefined_entity;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
@@ -89,6 +89,7 @@ fn m3u(text: &str) -> Catalog {
                 url: line.to_string(),
                 epg_id: attribute(info, "tvg-id").unwrap_or_default(),
                 logo: attribute(info, "tvg-logo").unwrap_or_default(),
+                ..Default::default()
             });
             info = "";
         }
@@ -170,37 +171,76 @@ fn xtream_item(source: &Source, kind: Kind, item: &Value) -> NewItem {
         epg_id: text(&item["epg_channel_id"]),
         // Series have a cover where channels and movies have an icon.
         logo: text(&item["stream_icon"]) + &text(&item["cover"]),
+        details: details(item),
+        season: 0,
     }
 }
 
-/// A series' episodes, from `get_series_info`, in order of season and episode.
-pub fn episodes(source: &Source, series_key: &str) -> Result<Vec<NewItem>> {
+/// The details in an Xtream movie, series or episode description. Panels name the date
+/// differently, and send a rating of 0 for none.
+fn details(info: &Value) -> Details {
+    let dates = [&info["releaseDate"], &info["releasedate"], &info["year"]].map(text);
+    let date = dates.into_iter().find(|date| !date.is_empty()).unwrap_or_default();
+    let rating = text(&info["rating"]).parse::<f64>().ok().filter(|rating| *rating > 0.);
+    Details {
+        plot: text(&info["plot"]).trim().to_string(),
+        year: date.chars().take(4).collect(),
+        genre: text(&info["genre"]),
+        rating: rating.map(|rating| format!("{rating:.1}")).unwrap_or_default(),
+    }
+}
+
+/// A movie's details from its own page, which has more than the list of movies.
+pub fn movie(source: &Source, key: &str) -> Result<Details> {
+    Ok(details(&api(source, &format!("get_vod_info&vod_id={key}"))?["info"]))
+}
+
+/// A series' details and its episodes, from `get_series_info`, in order of season and episode.
+pub fn series(source: &Source, series_key: &str) -> Result<(Details, Vec<NewItem>)> {
     let info = api(source, &format!("get_series_info&series_id={series_key}"))?;
     // The episodes come grouped by season, as in {"1": [...], "2": [...]}.
     let seasons = info["episodes"].as_object().into_iter().flatten();
-    let mut episodes: Vec<(i64, i64, NewItem)> = seasons
+    let mut episodes: Vec<(i64, NewItem)> = seasons
         .flat_map(|(season, list)| array(list).iter().map(move |episode| (season, episode)))
         .map(|(season, episode)| {
             let id = text(&episode["id"]);
             let url = stream(source, "series", &id, &text(&episode["container_extension"]));
             let number = text(&episode["episode_num"]).parse().unwrap_or(0);
             let (title, logo) = (text(&episode["title"]), text(&episode["info"]["movie_image"]));
-            let category = String::new();
-            let item = NewItem { kind: Kind::Episode, key: id, category, title, url, epg_id: String::new(), logo };
-            (season.parse().unwrap_or(0), number, item)
+            let season = season.parse().unwrap_or(0);
+            let details = details(&episode["info"]);
+            let item = NewItem { kind: Kind::Episode, key: id, title, url, logo, details, season, ..Default::default() };
+            (number, item)
         })
         .collect();
-    episodes.sort_by_key(|&(season, number, _)| (season, number));
-    Ok(episodes.into_iter().map(|(_, _, episode)| episode).collect())
+    episodes.sort_by_key(|(number, episode)| (episode.season, *number));
+    Ok((details(&info["info"]), episodes.into_iter().map(|(_, episode)| episode).collect()))
+}
+
+/// An Xtream account's state, as labels and values: whether it's active, when it expires, and
+/// how many streams it can play at once.
+pub fn account(source: &Source) -> Result<Vec<(&'static str, String)>> {
+    let info: Value = serde_json::from_reader(open(&api_address(source))?)?;
+    let user = &info["user_info"];
+    let date = |value: &Value| text(value).parse().map_or("Never".to_string(), date);
+    let trial = if text(&user["is_trial"]) == "1" { "Yes" } else { "No" };
+    Ok(vec![
+        ("Status", text(&user["status"])),
+        ("Expires", date(&user["exp_date"])),
+        ("Connections", format!("{} of {} in use", text(&user["active_cons"]), text(&user["max_connections"]))),
+        ("Trial", trial.to_string()),
+        ("Created", date(&user["created_at"])),
+    ])
 }
 
 /// Calls an action of the account's `player_api.php` endpoint.
 fn api(source: &Source, action: &str) -> Result<Value> {
-    let url = format!(
-        "{}/player_api.php?username={}&password={}&action={action}",
-        source.url, source.username, source.password
-    );
-    Ok(serde_json::from_reader(open(&url)?)?)
+    Ok(serde_json::from_reader(open(&format!("{}&action={action}", api_address(source)))?)?)
+}
+
+/// The account's `player_api.php` endpoint, which without an action describes the account.
+fn api_address(source: &Source) -> String {
+    format!("{}/player_api.php?username={}&password={}", source.url, source.username, source.password)
 }
 
 /// Where a stream plays from, as in `server/live/username/password/1234.ts`.
@@ -282,6 +322,20 @@ fn xmltv_time(text: &str) -> Option<i64> {
     let sign = if text.get(15..16) == Some("-") { -1 } else { 1 };
     let offset = number(16..18).zip(number(18..20)).map_or(0, |(hours, minutes)| sign * (hours * 3600 + minutes * 60));
     Some(days * 86400 + time - offset)
+}
+
+/// A date like `2027-03-01`, for seconds since 1970, by Howard Hinnant's `civil_from_days`.
+pub fn date(seconds: i64) -> String {
+    let days = seconds.div_euclid(86400) + 719468;
+    let era = days.div_euclid(146097);
+    let day_of_era = days - era * 146097;
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 { month_index + 3 } else { month_index - 9 };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!("{year}-{month:02}-{day:02}")
 }
 
 /// Days from 1970-01-01 to a date, by Howard Hinnant's `days_from_civil` algorithm.

@@ -35,14 +35,15 @@ impl Mpv {
     }
 
     /// Reads a number property, or 0 while it has no value.
-    pub fn number(&self, name: &CStr) -> f64 {
-        let mut value = 0.0;
+    pub fn number(&self, name: &str) -> f64 {
+        let (name, mut value) = (CString::new(name).unwrap(), 0.0);
         unsafe { mpv_get_property(self.0, name.as_ptr(), FORMAT_DOUBLE, (&raw mut value).cast()) };
         value
     }
 
     /// Reads a property as text, or an empty string while it has no value.
-    pub fn text(&self, name: &CStr) -> String {
+    pub fn text(&self, name: &str) -> String {
+        let name = CString::new(name).unwrap();
         let value = unsafe { mpv_get_property_string(self.0, name.as_ptr()) };
         if value.is_null() {
             return String::new();
@@ -53,8 +54,8 @@ impl Mpv {
     }
 
     /// Reads a yes/no property.
-    pub fn flag(&self, name: &CStr) -> bool {
-        let mut value: c_int = 0;
+    pub fn flag(&self, name: &str) -> bool {
+        let (name, mut value) = (CString::new(name).unwrap(), 0 as c_int);
         unsafe { mpv_get_property(self.0, name.as_ptr(), FORMAT_FLAG, (&raw mut value).cast()) };
         value != 0
     }

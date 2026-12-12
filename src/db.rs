@@ -76,20 +76,38 @@ CREATE TABLE IF NOT EXISTS history (
 const MIGRATIONS: &[&str] = &[
     "ALTER TABLE items ADD COLUMN logo TEXT NOT NULL DEFAULT ''",
     "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    // Movies' and series' details, episodes' seasons, when sources were last downloaded, and
+    // where each video was left.
+    "ALTER TABLE items ADD COLUMN plot TEXT NOT NULL DEFAULT '';
+     ALTER TABLE items ADD COLUMN year TEXT NOT NULL DEFAULT '';
+     ALTER TABLE items ADD COLUMN genre TEXT NOT NULL DEFAULT '';
+     ALTER TABLE items ADD COLUMN rating TEXT NOT NULL DEFAULT '';
+     ALTER TABLE items ADD COLUMN season INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE sources ADD COLUMN updated INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE sources ADD COLUMN guide_updated INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE history ADD COLUMN position REAL NOT NULL DEFAULT 0;
+     ALTER TABLE history ADD COLUMN duration REAL NOT NULL DEFAULT 0;",
 ];
 
 const UPSERT_ITEM: &str = "
-INSERT INTO items (source_id, kind, key, category, series_id, title, url, epg_id, search, position, generation, logo)
-VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+INSERT INTO items (source_id, kind, key, category, series_id, title, url, epg_id, search, position, generation, logo,
+    plot, year, genre, rating, season)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
 ON CONFLICT (source_id, kind, key) DO UPDATE SET
     category = excluded.category, series_id = excluded.series_id, title = excluded.title,
     url = excluded.url, epg_id = excluded.epg_id, search = excluded.search,
-    position = excluded.position, generation = excluded.generation, logo = excluded.logo
+    position = excluded.position, generation = excluded.generation, logo = excluded.logo,
+    season = excluded.season,
+    -- Lists give fewer details than an item's own page, so what's missing keeps what was there.
+    plot = coalesce(nullif(excluded.plot, ''), plot), year = coalesce(nullif(excluded.year, ''), year),
+    genre = coalesce(nullif(excluded.genre, ''), genre), rating = coalesce(nullif(excluded.rating, ''), rating)
 ";
 
 /// The columns `item` reads, in its order.
 const ITEM: &str = "items.id, items.source_id, items.kind, items.key, items.title, items.url, items.epg_id,
-    items.logo, items.id IN (SELECT item_id FROM favorites)";
+    items.logo, items.id IN (SELECT item_id FROM favorites), items.plot, items.year, items.genre, items.rating,
+    items.season, coalesce((SELECT position FROM history WHERE item_id = items.id), 0),
+    coalesce((SELECT duration FROM history WHERE item_id = items.id), 0)";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SourceKind {
@@ -125,8 +143,9 @@ impl SourceKind {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum Kind {
+    #[default]
     Video,
     Live,
     Movie,
@@ -181,16 +200,28 @@ pub struct Source {
     pub username: String,
     pub password: String,
     pub guide: String,
+    /// When its list and its TV guide were last downloaded, in seconds since 1970, or 0 if never.
+    pub updated: i64,
+    pub guide_updated: i64,
 }
 
 impl Source {
     /// A source not stored yet, so without an id.
     pub fn new(name: String, kind: SourceKind, url: String, username: String, password: String) -> Self {
-        Self { id: 0, name, kind, url, username, password, guide: String::new() }
+        Self { id: 0, name, kind, url, username, password, guide: String::new(), updated: 0, guide_updated: 0 }
     }
 }
 
-#[derive(Clone)]
+/// What a movie or series is about, as its source describes it. Any part can be empty.
+#[derive(Clone, Default, PartialEq)]
+pub struct Details {
+    pub plot: String,
+    pub year: String,
+    pub genre: String,
+    pub rating: String,
+}
+
+#[derive(Clone, PartialEq)]
 pub struct Item {
     pub id: i64,
     pub source_id: i64,
@@ -202,6 +233,19 @@ pub struct Item {
     /// The address of its picture: a channel's logo, a movie's poster. Empty if it has none.
     pub logo: String,
     pub favorite: bool,
+    pub details: Details,
+    /// An episode's season.
+    pub season: i64,
+    /// Where it was left and how long it is, in seconds, or 0 if it hasn't been watched.
+    pub position: f64,
+    pub duration: f64,
+}
+
+impl Item {
+    /// How much of it was watched, from 0 to 1, while it's started and not finished.
+    pub fn progress(&self) -> Option<f64> {
+        Some(self.position / self.duration).filter(|progress| (0.01..0.95).contains(progress))
+    }
 }
 
 /// What a source lists, as downloaded.
@@ -218,6 +262,7 @@ pub struct Category {
     pub name: String,
 }
 
+#[derive(Default)]
 pub struct NewItem {
     pub kind: Kind,
     pub key: String,
@@ -226,6 +271,8 @@ pub struct NewItem {
     pub url: String,
     pub epg_id: String,
     pub logo: String,
+    pub details: Details,
+    pub season: i64,
 }
 
 pub struct Program {
@@ -256,7 +303,9 @@ impl Db {
     pub fn sources(&self) -> Vec<Source> {
         let mut statement = self
             .0
-            .prepare_cached("SELECT id, name, kind, url, username, password, guide FROM sources ORDER BY name")
+            .prepare_cached(
+                "SELECT id, name, kind, url, username, password, guide, updated, guide_updated FROM sources ORDER BY name",
+            )
             .unwrap();
         let sources = statement.query_map([], |row| {
             Ok(Source {
@@ -267,6 +316,8 @@ impl Db {
                 username: row.get(4)?,
                 password: row.get(5)?,
                 guide: row.get(6)?,
+                updated: row.get(7)?,
+                guide_updated: row.get(8)?,
             })
         });
         sources.unwrap().map(Result::unwrap).collect()
@@ -311,12 +362,7 @@ impl Db {
             }
             let mut item = transaction.prepare_cached(UPSERT_ITEM).unwrap();
             for (position, i) in catalog.items.iter().enumerate() {
-                let search = normalize(&i.title);
-                item.execute(params![
-                    source_id, i.kind.as_str(), i.key, i.category, None::<i64>,
-                    i.title, i.url, i.epg_id, search, position as i64, generation, i.logo
-                ])
-                .unwrap();
+                upsert(&mut item, source_id, i, None, position, generation);
             }
         }
         transaction
@@ -326,26 +372,37 @@ impl Db {
             )
             .unwrap();
         transaction
-            .execute("UPDATE sources SET guide = ?2 WHERE id = ?1", params![source_id, catalog.guide.as_deref().unwrap_or("")])
+            .execute(
+                "UPDATE sources SET guide = ?2, updated = ?3 WHERE id = ?1",
+                params![source_id, catalog.guide.as_deref().unwrap_or(""), now()],
+            )
             .unwrap();
         transaction.commit().unwrap();
     }
 
-    /// Stores a series' episodes, in the order given.
-    pub fn store_episodes(&mut self, source_id: i64, series_id: i64, episodes: &[NewItem]) {
+    /// Stores a series' details, and its episodes in the order given.
+    pub fn store_series(&mut self, source_id: i64, series_id: i64, details: &Details, episodes: &[NewItem]) {
         let transaction = self.0.transaction().unwrap();
         {
             let mut item = transaction.prepare_cached(UPSERT_ITEM).unwrap();
-            for (position, e) in episodes.iter().enumerate() {
-                let search = normalize(&e.title);
-                item.execute(params![
-                    source_id, Kind::Episode.as_str(), e.key, "", series_id,
-                    e.title, e.url, "", search, position as i64, 0, e.logo
-                ])
-                .unwrap();
+            for (position, episode) in episodes.iter().enumerate() {
+                upsert(&mut item, source_id, episode, Some(series_id), position, 0);
             }
         }
         transaction.commit().unwrap();
+        self.store_details(series_id, details);
+    }
+
+    /// Stores what an item's own page says about it, keeping what it leaves out.
+    pub fn store_details(&self, item_id: i64, details: &Details) {
+        self.0
+            .execute(
+                "UPDATE items SET plot = coalesce(nullif(?2, ''), plot), year = coalesce(nullif(?3, ''), year),
+                     genre = coalesce(nullif(?4, ''), genre), rating = coalesce(nullif(?5, ''), rating)
+                 WHERE id = ?1",
+                params![item_id, details.plot, details.year, details.genre, details.rating],
+            )
+            .unwrap();
     }
 
     /// Replaces a source's TV guide.
@@ -360,6 +417,7 @@ impl Db {
                 program.execute(params![source_id, p.epg_id, p.start, p.stop, p.title]).unwrap();
             }
         }
+        transaction.execute("UPDATE sources SET guide_updated = ?2 WHERE id = ?1", params![source_id, now()]).unwrap();
         transaction.commit().unwrap();
     }
 
@@ -371,10 +429,8 @@ impl Db {
                 row.get(0)
             })
             .unwrap();
-        let search = normalize(url);
-        self.0
-            .execute(UPSERT_ITEM, params![source_id, Kind::Video.as_str(), url, "", None::<i64>, url, url, "", search, position, 0, ""])
-            .unwrap();
+        let video = NewItem { key: url.into(), title: url.into(), url: url.into(), ..Default::default() };
+        upsert(&mut self.0.prepare_cached(UPSERT_ITEM).unwrap(), source_id, &video, None, position as usize, 0);
     }
 
     /// Gives a playlist video still titled by its URL the title its stream reported.
@@ -402,19 +458,36 @@ impl Db {
     }
 
     /// A source's items that match `query`: of one kind, narrowed to a category if one is given,
-    /// or a series' episodes if a series is.
-    pub fn items(&self, source_id: i64, kind: Kind, category: Option<&str>, series: Option<i64>, query: &str) -> Vec<Item> {
+    /// or a series' episodes of one season if a series is.
+    pub fn items(&self, source_id: i64, kind: Kind, category: Option<&str>, series: Option<(i64, i64)>, query: &str) -> Vec<Item> {
         // Episodes belong to their series, not to the category it's in.
         let (kind, category) = series.map_or((kind, category), |_| (Kind::Episode, None));
+        let (series, season) = series.unzip();
         self.select(
             &format!(
                 "SELECT {ITEM} FROM items
                  WHERE source_id = ?1 AND kind = ?2 AND (?3 IS NULL OR category = ?3)
-                     AND (?4 IS NULL OR series_id = ?4) AND search LIKE ?5
+                     AND (?4 IS NULL OR (series_id = ?4 AND season = ?5)) AND search LIKE ?6
                  ORDER BY position"
             ),
-            params![source_id, kind.as_str(), category, series, like(query)],
+            params![source_id, kind.as_str(), category, series, season, like(query)],
         )
+    }
+
+    /// A series' seasons, in order.
+    pub fn seasons(&self, series_id: i64) -> Vec<i64> {
+        let mut statement =
+            self.0.prepare_cached("SELECT DISTINCT season FROM items WHERE series_id = ?1 ORDER BY season").unwrap();
+        statement.query_map([series_id], |row| row.get(0)).unwrap().map(Result::unwrap).collect()
+    }
+
+    pub fn item(&self, id: i64) -> Option<Item> {
+        self.select(&format!("SELECT {ITEM} FROM items WHERE id = ?1"), [id]).pop()
+    }
+
+    /// The item that plays from an address, such as the one mpv moved on to in its queue.
+    pub fn item_by_url(&self, url: &str) -> Option<Item> {
+        self.select(&format!("SELECT {ITEM} FROM items WHERE url = ?1 LIMIT 1"), [url]).pop()
     }
 
     pub fn favorites(&self, query: &str) -> Vec<Item> {
@@ -461,6 +534,13 @@ impl Db {
             .unwrap();
     }
 
+    /// Remembers where a video was left, to resume it there and show how much is watched.
+    pub fn save_progress(&self, item_id: i64, position: f64, duration: f64) {
+        self.0
+            .execute("UPDATE history SET position = ?2, duration = ?3 WHERE item_id = ?1", params![item_id, position, duration])
+            .unwrap();
+    }
+
     pub fn watched(&self, item_id: i64) {
         self.0
             .execute(
@@ -498,7 +578,30 @@ fn item(row: &Row) -> rusqlite::Result<Item> {
         epg_id: row.get(6)?,
         logo: row.get(7)?,
         favorite: row.get(8)?,
+        details: Details { plot: row.get(9)?, year: row.get(10)?, genre: row.get(11)?, rating: row.get(12)? },
+        season: row.get(13)?,
+        position: row.get(14)?,
+        duration: row.get(15)?,
     })
+}
+
+/// Stores one item through a prepared `UPSERT_ITEM`.
+fn upsert(
+    statement: &mut rusqlite::CachedStatement,
+    source_id: i64,
+    item: &NewItem,
+    series_id: Option<i64>,
+    position: usize,
+    generation: i64,
+) {
+    let d = &item.details;
+    statement
+        .execute(params![
+            source_id, item.kind.as_str(), item.key, item.category, series_id, item.title, item.url,
+            item.epg_id, normalize(&item.title), position as i64, generation, item.logo,
+            d.plot, d.year, d.genre, d.rating, item.season
+        ])
+        .unwrap();
 }
 
 /// A `LIKE` pattern matching text that contains `query`, which went through `normalize`.

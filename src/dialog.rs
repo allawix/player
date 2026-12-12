@@ -1,9 +1,14 @@
-//! Dialogs: adding a playlist, and confirming a removal. Each is a window of its own, which each
-//! platform shows as a native modal dialog over the player, since the video's native surface
-//! would cover anything drawn inside the player's window.
+//! Dialogs: adding a playlist, confirming a removal, settings, audio and subtitles, and a
+//! playlist's info. Each is a window of its own, which each platform shows as a native modal
+//! dialog over the player, since the video's native surface would cover anything drawn inside
+//! the player's window.
 
 use crate::db::{Db, Source, SourceKind};
-use crate::{Player, tv};
+use crate::mpv::Mpv;
+use crate::{Player, tv, ui};
+use gpui_kit::component::description_list::DescriptionList;
+use gpui_kit::component::spinner::Spinner;
+use std::sync::Arc;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::form::{Field, Form};
@@ -311,6 +316,8 @@ impl Render for Confirm {
 
 /// The setting for how Xtream channels play: empty for MPEG-TS, the default, or "hls".
 pub const LIVE_FORMAT: &str = "live_format";
+/// The setting for the theme: empty to follow the system, the default, or "light" or "dark".
+pub const THEME: &str = "theme";
 
 pub fn settings(cx: &mut App) {
     let options = options("Settings", 440., cx);
@@ -324,6 +331,16 @@ struct Settings {
 
 impl Render for Settings {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        const THEMES: [&str; 3] = ["", "light", "dark"];
+        let theme = THEMES.iter().position(|theme| *theme == self.db.setting(THEME));
+        let appearance = RadioGroup::horizontal("theme")
+            .children(["System", "Light", "Dark"])
+            .selected_index(theme)
+            .on_change(cx.listener(|this, index: &usize, window, cx| {
+                this.db.set_setting(THEME, THEMES[*index]);
+                ui::apply_theme(THEMES[*index], window, cx);
+                cx.notify();
+            }));
         let hls = self.db.setting(LIVE_FORMAT) == "hls";
         let format = RadioGroup::vertical("live-format")
             .children(["MPEG-TS (recommended)", "HLS"])
@@ -339,7 +356,7 @@ impl Render for Settings {
             .gap_4()
             .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Settings"))
             .child(
-                Form::new().child(
+                Form::new().child(Field::new().label("Appearance").child(appearance)).child(
                     Field::new()
                         .label("Live channels")
                         .description(
@@ -349,6 +366,160 @@ impl Render for Settings {
                         .child(format),
                 ),
             )
+            .child(
+                h_flex()
+                    .justify_end()
+                    .child(Button::new("done").primary().label("Done").on_click(|_, window, _| window.remove_window())),
+            );
+        page(content, cx)
+    }
+}
+
+pub fn tracks(mpv: Arc<Mpv>, cx: &mut App) {
+    let options = options("Audio and subtitles", 420., cx);
+    gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| Tracks { mpv })).detach();
+}
+
+/// The playing video's audio tracks and subtitles, to pick from. A pick applies at once.
+struct Tracks {
+    mpv: Arc<Mpv>,
+}
+
+impl Tracks {
+    /// The tracks of one type, "audio" or "sub", as mpv's ids and labels, and which is selected.
+    fn list(&self, kind: &str) -> (Vec<String>, Vec<String>, Option<usize>) {
+        let mpv = &self.mpv;
+        let count = mpv.number("track-list/count") as usize;
+        let tracks = (0..count).filter(|n| mpv.text(&format!("track-list/{n}/type")) == kind);
+        let (mut ids, mut labels, mut selected) = (Vec::new(), Vec::new(), None);
+        for n in tracks {
+            let field = |name: &str| mpv.text(&format!("track-list/{n}/{name}"));
+            let id = field("id");
+            let named = [field("title"), field("lang")].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>();
+            labels.push(match named.is_empty() {
+                true => format!("Track {id}"),
+                false => named.join(" · "),
+            });
+            if mpv.flag(&format!("track-list/{n}/selected")) {
+                selected = Some(ids.len());
+            }
+            ids.push(id);
+        }
+        (ids, labels, selected)
+    }
+}
+
+impl Render for Tracks {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (audio_ids, audio, audio_selected) = self.list("audio");
+        let (mut subtitle_ids, mut subtitles, subtitle_selected) = self.list("sub");
+        // Subtitles can be turned off: that's the first choice.
+        subtitle_ids.insert(0, "no".into());
+        subtitles.insert(0, "Off".into());
+        let audio = RadioGroup::vertical("audio")
+            .children(audio)
+            .selected_index(audio_selected)
+            .on_change(cx.listener(move |this, index: &usize, _, cx| {
+                this.mpv.command(&["set", "aid", &audio_ids[*index]]);
+                cx.notify();
+            }));
+        let subtitles = RadioGroup::vertical("subtitles")
+            .children(subtitles)
+            .selected_index(Some(subtitle_selected.map_or(0, |index| index + 1)))
+            .on_change(cx.listener(move |this, index: &usize, _, cx| {
+                this.mpv.command(&["set", "sid", &subtitle_ids[*index]]);
+                cx.notify();
+            }));
+        let content = v_flex()
+            .key_context("Tracks")
+            .on_action(cx.listener(|_, _: &Escape, window, _| window.remove_window()))
+            .p_5()
+            .gap_4()
+            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Audio and subtitles"))
+            .child(
+                Form::new()
+                    .child(Field::new().label("Audio").child(audio))
+                    .child(Field::new().label("Subtitles").child(subtitles)),
+            )
+            .child(
+                h_flex()
+                    .justify_end()
+                    .child(Button::new("done").primary().label("Done").on_click(|_, window, _| window.remove_window())),
+            );
+        page(content, cx)
+    }
+}
+
+pub fn info(source: Source, cx: &mut App) {
+    let options = options("Playlist info", 440., cx);
+    gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Info::new(source, window, cx))).detach();
+}
+
+/// A TV playlist's state: when it was last downloaded and, for an Xtream account, the account
+/// as the provider reports it, fetched when the window opens.
+struct Info {
+    source: Source,
+    account: Option<Result<Vec<(&'static str, String)>, String>>,
+}
+
+impl Info {
+    fn new(source: Source, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        if source.kind == SourceKind::Xtream {
+            let job = cx.background_executor().spawn({
+                let source = source.clone();
+                async move { tv::account(&source).map_err(|error| error.to_string()) }
+            });
+            cx.spawn_in(window, async move |this, cx| {
+                let account = job.await;
+                this.update(cx, |this, cx| {
+                    this.account = Some(account);
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+        Self { source, account: None }
+    }
+}
+
+impl Render for Info {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let source = &self.source;
+        let kind = match source.kind {
+            SourceKind::Xtream => "Xtream Codes",
+            SourceKind::M3u | SourceKind::Playlist => "M3U playlist",
+        };
+        let mut list = DescriptionList::new()
+            .columns(1)
+            .label_width(px(140.))
+            .item("Type", kind, 1)
+            .item("Updated", ui::ago(source.updated), 1)
+            .item("TV guide updated", ui::ago(source.guide_updated), 1);
+        if let Some(Ok(account)) = &self.account {
+            list = account.iter().fold(list, |list, (label, value)| list.item(*label, value.clone(), 1));
+        }
+        let account = match (&self.account, source.kind) {
+            (None, SourceKind::Xtream) => Some(
+                h_flex()
+                    .gap_2()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(Spinner::new())
+                    .child("Asking the provider about the account…")
+                    .into_any_element(),
+            ),
+            (Some(Err(error)), _) => Some(Alert::error("account", error.clone()).title("Couldn't reach the provider").into_any_element()),
+            _ => None,
+        };
+        let content = v_flex()
+            .key_context("Info")
+            .on_action(cx.listener(|_, _: &Escape, window, _| window.remove_window()))
+            .p_5()
+            .gap_4()
+            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(source.name.clone()))
+            .child(list)
+            .children(account)
             .child(
                 h_flex()
                     .justify_end()
