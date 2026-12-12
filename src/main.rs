@@ -767,7 +767,7 @@ fn load_sources(db: &Db) -> Vec<Source> {
     if !sources.is_empty() {
         return sources;
     }
-    db.add_source(&Source::new("Playlist".into(), SourceKind::Playlist, String::new(), String::new(), String::new()));
+    db.save_source(&Source::new("Playlist".into(), SourceKind::Playlist, String::new(), String::new(), String::new())).unwrap();
     db.sources()
 }
 

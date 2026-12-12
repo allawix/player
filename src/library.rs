@@ -150,11 +150,15 @@ impl Player {
                     },
                 ))
             });
-            let (adder, remover, info) = (player.clone(), player.clone(), home.clone());
+            let (adder, editor, remover, info) = (player.clone(), player.clone(), player.clone(), home.clone());
+            let edited = home.clone();
             let id = home.id;
             menu.separator()
                 .item(PopupMenuItem::new("Add playlist…").icon(IconName::Plus).on_click(move |_, window, cx| {
                     dialog::add(adder.clone(), window, cx);
+                }))
+                .item(PopupMenuItem::new("Edit playlist…").icon(IconName::Pencil).on_click(move |_, window, cx| {
+                    dialog::edit(editor.clone(), edited.clone(), window, cx);
                 }))
                 .when(home.kind != SourceKind::Playlist, |menu| {
                     menu.item(PopupMenuItem::new("Playlist info…").icon(IconName::Info).on_click(move |_, window, cx| {

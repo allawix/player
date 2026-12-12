@@ -345,19 +345,25 @@ impl Db {
         sources.unwrap().map(Result::unwrap).collect()
     }
 
-    /// Stores a source, or updates the one with the same name, and returns its id.
-    pub fn add_source(&self, source: &Source) -> i64 {
-        self.0
-            .query_row(
-                "INSERT INTO sources (name, kind, url, username, password) VALUES (?1, ?2, ?3, ?4, ?5)
+    /// Stores a new source, or updates the one with the same name, and returns its id. A stored
+    /// source, one with an id, gets its details replaced.
+    pub fn save_source(&self, source: &Source) -> rusqlite::Result<i64> {
+        let details = params![source.id, source.name, source.kind.as_str(), source.url, source.username, source.password];
+        match source.id {
+            0 => self.0.query_row(
+                "INSERT INTO sources (name, kind, url, username, password) VALUES (?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT (name) DO UPDATE SET
                      kind = excluded.kind, url = excluded.url,
                      username = excluded.username, password = excluded.password
                  RETURNING id",
-                params![source.name, source.kind.as_str(), source.url, source.username, source.password],
+                details,
                 |row| row.get(0),
-            )
-            .unwrap()
+            ),
+            id => self
+                .0
+                .execute("UPDATE sources SET name = ?2, kind = ?3, url = ?4, username = ?5, password = ?6 WHERE id = ?1", details)
+                .map(|_| id),
+        }
     }
 
     /// Removes a source, and with it everything it had: categories, items, guide, favorites, history.

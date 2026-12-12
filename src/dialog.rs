@@ -1,4 +1,4 @@
-//! Dialogs: adding a playlist, confirming a removal, settings, and a playlist's info, as GPUI
+//! Dialogs: adding or editing a playlist, confirming a removal, settings, and a playlist's info, as GPUI
 //! Kit dialogs over the player. The video hides while one is open, since its native surface
 //! would cover it.
 
@@ -50,8 +50,11 @@ enum Notice {
     Error(SharedString),
 }
 
-pub struct AddDialog {
+/// The form that adds a playlist, or edits one: then it's filled in with the playlist's details.
+pub struct SourceForm {
     player: WeakEntity<Player>,
+    /// The playlist being edited, or 0 while adding one.
+    id: i64,
     method: Method,
     name: Entity<InputState>,
     url: Entity<InputState>,
@@ -75,17 +78,27 @@ fn show(title: &'static str, view: impl Into<AnyView>, window: &mut Window, cx: 
 }
 
 pub fn add(player: WeakEntity<Player>, window: &mut Window, cx: &mut App) {
-    let form = cx.new(|cx| AddDialog::new(player, window, cx));
+    let blank = Source::new(String::new(), SourceKind::M3u, String::new(), String::new(), String::new());
+    edit(player, blank, window, cx);
+}
+
+/// Edits a playlist's details. One not stored yet, with no id, is added instead.
+pub fn edit(player: WeakEntity<Player>, source: Source, window: &mut Window, cx: &mut App) {
+    let (title, action) = match source.id {
+        0 => ("Add playlist", "Add playlist"),
+        _ => ("Edit playlist", "Save"),
+    };
+    let form = cx.new(|cx| SourceForm::new(player, source, window, cx));
     window.open_dialog(cx, move |dialog: Dialog, _, cx| {
         let form = form.clone();
         let busy = form.read(cx).busy;
-        dialog.title("Add playlist").child(form.clone()).footer(
+        dialog.title(title).child(form.clone()).footer(
             DialogFooter::new()
                 .child(DialogClose::new().trigger(|button| button.ghost().label("Cancel")))
                 .child(
                     Button::new("add")
                         .primary()
-                        .label("Add playlist")
+                        .label(action)
                         .loading(busy)
                         .on_click(move |_, window, cx| form.update(cx, |form, cx| form.add(window, cx))),
                 ),
@@ -93,15 +106,22 @@ pub fn add(player: WeakEntity<Player>, window: &mut Window, cx: &mut App) {
     });
 }
 
-impl AddDialog {
-    fn new(player: WeakEntity<Player>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let field = |placeholder: &'static str, window: &mut Window, cx: &mut Context<Self>| {
-            cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
+impl SourceForm {
+    fn new(player: WeakEntity<Player>, source: Source, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let field = |placeholder: &'static str, value: &str, window: &mut Window, cx: &mut Context<Self>| {
+            cx.new(|cx| InputState::new(window, cx).placeholder(placeholder).default_value(value.to_string()))
         };
-        let url = field("http://example.com/list.m3u", window, cx);
-        let server = field("http://example.com:8080", window, cx);
-        let (name, username) = (field("", window, cx), field("", window, cx));
-        let password = cx.new(|cx| InputState::new(window, cx).masked(true));
+        // An M3U source's address is its list's, an Xtream source's its server's.
+        let (method, list, host) = match source.kind {
+            SourceKind::M3u => (Method::M3u, source.url.as_str(), ""),
+            SourceKind::Xtream => (Method::Xtream, "", source.url.as_str()),
+            SourceKind::Playlist => (Method::Playlist, "", ""),
+        };
+        let url = field("http://example.com/list.m3u", list, window, cx);
+        let server = field("http://example.com:8080", host, window, cx);
+        let name = field("", &source.name, window, cx);
+        let username = field("", &source.username, window, cx);
+        let password = cx.new(|cx| InputState::new(window, cx).masked(true).default_value(source.password.clone()));
 
         // Enter in any box adds.
         let mut subscriptions: Vec<Subscription> = [&name, &url, &server, &username, &password]
@@ -121,11 +141,17 @@ impl AddDialog {
                 this.detect_xtream(&text, window, cx);
             }
         }));
-        url.update(cx, |url, cx| url.focus(window, cx));
+        let first = match method {
+            Method::M3u => &url,
+            Method::Xtream => &server,
+            Method::Playlist => &name,
+        };
+        first.update(cx, |input, cx| input.focus(window, cx));
 
         Self {
             player,
-            method: Method::M3u,
+            id: source.id,
+            method,
             name,
             url,
             server,
@@ -161,8 +187,8 @@ impl AddDialog {
         cx.notify();
     }
 
-    /// Adds the source the form describes, once its list downloads, so a wrong address or
-    /// password shows here and the form can be fixed.
+    /// Adds or saves the source the form describes, once its list downloads, so a wrong address
+    /// or password shows here and the form can be fixed.
     fn add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
@@ -179,12 +205,13 @@ impl AddDialog {
             Method::Playlist => (!name.is_empty())
                 .then(|| Source::new(name, SourceKind::Playlist, String::new(), String::new(), String::new())),
         };
-        let Some(source) = source else {
+        let Some(mut source) = source else {
             self.notice = Some(Notice::Error("Fill in the fields first.".into()));
             cx.notify();
             return;
         };
 
+        source.id = self.id;
         self.busy = true;
         self.notice = None;
         cx.notify();
@@ -192,7 +219,7 @@ impl AddDialog {
             // A playlist of the user's own has nothing to download.
             let catalog = (source.kind != SourceKind::Playlist).then(|| tv::catalog(&source)).transpose()?;
             let id = db::write(move |db| {
-                let id = db.add_source(&source);
+                let id = db.save_source(&source)?;
                 catalog.map_or(Ok(()), |catalog| db.store_catalog(id, &catalog)).map(|()| id)
             })?;
             tv::Result::Ok(id)
@@ -216,7 +243,7 @@ impl AddDialog {
     }
 }
 
-impl Render for AddDialog {
+impl Render for SourceForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let fields = match self.method {
             Method::M3u => vec![Field::new().label("Address").child(Input::new(&self.url))],
@@ -240,14 +267,15 @@ impl Render for AddDialog {
         v_flex()
             .gap_4()
             .child(div().text_sm().text_color(cx.theme().muted_foreground).child(self.method.help()))
-            .child(
+            // A playlist keeps its kind: an M3U address of an Xtream panel still turns into Xtream.
+            .when(self.id == 0, |form| form.child(
                 TabBar::new("method")
                     .segmented()
                     .w_full()
                     .children(Method::ALL.map(|method| Tab::new().label(method.label())))
                     .selected_index(selected)
                     .on_click(cx.listener(|this, index: &usize, window, cx| this.select(Method::ALL[*index], window, cx))),
-            )
+            ))
             .child(Form::new().children(fields).child(Field::new().label(name).child(Input::new(&self.name))))
             .children(notice)
     }
