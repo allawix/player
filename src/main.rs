@@ -678,6 +678,7 @@ fn main() {
     let app = gpui_kit::application().with_assets(ui::Icons).with_http_client(Arc::new(ui::Http));
     app.run(|cx: &mut App| {
         gpui_kit::init(cx);
+        ui::install_theme(cx);
 
         // Playback keys work everywhere except while typing in a text box.
         let player = Some("Player && !Input");

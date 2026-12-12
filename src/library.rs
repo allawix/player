@@ -21,7 +21,7 @@ use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, Div, FontWeight, Pixels, SharedString, UniformList,
-    UniformListScrollHandle, WeakEntity, Window, div, prelude::*, px, uniform_list,
+    UniformListScrollHandle, WeakEntity, Window, div, linear_color_stop, linear_gradient, prelude::*, px, uniform_list,
 };
 use std::ops::Range;
 
@@ -377,6 +377,7 @@ impl Player {
             .id("movie")
             .flex_1()
             .min_h_0()
+            .bg(glow(cx))
             .overflow_y_scrollbar()
             .child(
                 h_flex()
@@ -439,6 +440,7 @@ impl Player {
         v_flex()
             .flex_1()
             .min_h_0()
+            .bg(glow(cx))
             .child(
                 h_flex()
                     .items_start()
@@ -451,6 +453,7 @@ impl Player {
                             .min_w_0()
                             .max_w(px(720.))
                             .gap_2()
+                            .child(div().text_2xl().font_weight(FontWeight::BOLD).child(series.title.clone()))
                             .child(div().text_color(theme.muted_foreground).child(ui::meta(&series.details)))
                             .child(div().text_sm().line_clamp(6).child(series.details.plot.clone())),
                     ),
@@ -475,18 +478,23 @@ impl Player {
     fn cell(&self, index: usize, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let item = &self.rows[index];
+        let primary = theme.primary;
         v_flex()
             .id(SharedString::from(format!("cell-{}", item.id)))
+            .group("cell")
             .w(px(CELL))
-            .gap_1()
+            .gap_2()
             .p_1()
-            .rounded(theme.radius)
             .cursor_pointer()
-            .hover(|cell| cell.bg(theme.list_hover))
             .child(
                 div()
                     .relative()
-                    .child(poster(item, POSTER, cx))
+                    .rounded(theme.radius_lg)
+                    .shadow_lg()
+                    .border_2()
+                    .border_color(gpui_kit::transparent_black())
+                    .group_hover("cell", |poster| poster.border_color(primary))
+                    .child(poster(item, POSTER - 4., cx))
                     .children(item.favorite.then(|| {
                         div().absolute().top_1().right_1().child(Icon::new(IconName::StarFill).small().text_color(theme.warning))
                     }))
@@ -498,7 +506,15 @@ impl Player {
                         )
                     })),
             )
-            .child(div().h_10().text_sm().line_clamp(2).child(item.title.clone()))
+            .child(
+                div()
+                    .h_10()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .line_clamp(2)
+                    .group_hover("cell", |title| title.text_color(primary))
+                    .child(item.title.clone()),
+            )
             .on_click(cx.listener(move |this, _, window, cx| this.activate(index, window, cx)))
             .context_menu(item_menu(cx.weak_entity(), item.clone()))
             .into_any_element()
@@ -608,6 +624,16 @@ fn item_menu(
     }
 }
 
+/// A soft glow of the primary color at the top of a movie's or series' page, fading out.
+fn glow(cx: &App) -> gpui_kit::Background {
+    let theme = cx.theme();
+    linear_gradient(
+        180.,
+        linear_color_stop(theme.primary.opacity(0.16), 0.),
+        linear_color_stop(theme.background.opacity(0.), 0.55),
+    )
+}
+
 /// An item's poster, at a width, in the shape of a film poster, or its initials while it has none.
 fn poster(item: &Item, width: f32, cx: &App) -> Avatar {
     Avatar::new()
@@ -615,7 +641,7 @@ fn poster(item: &Item, width: f32, cx: &App) -> Avatar {
         .when(!item.logo.is_empty(), |poster| poster.src(item.logo.clone()))
         .w(px(width))
         .h(px(width * 1.5))
-        .rounded(cx.theme().radius)
+        .rounded(cx.theme().radius_lg)
 }
 
 fn kind_icon(kind: Kind) -> IconName {

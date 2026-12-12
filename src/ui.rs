@@ -5,7 +5,7 @@ use futures::{FutureExt, channel::oneshot, future::BoxFuture};
 use gpui_kit::assets::{Assets, icon_assets};
 use gpui_kit::http_client::{AsyncBody, HttpClient, Request, Response, Url, http::HeaderValue};
 use crate::db::{self, Details, Item};
-use gpui_kit::component::{Theme, ThemeMode};
+use gpui_kit::component::{Theme, ThemeMode, ThemeRegistry};
 use gpui_kit::{App, AssetSource, SharedString, Window};
 use std::borrow::Cow;
 
@@ -67,6 +67,17 @@ pub fn clock(seconds: f64) -> String {
         0 => format!("{minutes}:{seconds:02}"),
         hours => format!("{hours}:{minutes:02}:{seconds:02}"),
     }
+}
+
+/// Installs the player's own light and dark themes, from `theme.json`: shadcn's zinc
+/// neutrals, with violet as the primary color.
+pub fn install_theme(cx: &mut App) {
+    let registry = ThemeRegistry::global_mut(cx);
+    registry.load_themes_from_str(include_str!("theme.json")).unwrap();
+    let theme = |name: &str| registry.themes()[&SharedString::from(name)].clone();
+    let (light, dark) = (theme("Player Light"), theme("Player Dark"));
+    let theme = Theme::global_mut(cx);
+    (theme.light_theme, theme.dark_theme) = (light, dark);
 }
 
 /// Applies the theme setting: "light", "dark", or empty to follow the system.
