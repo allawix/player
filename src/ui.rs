@@ -7,7 +7,7 @@ use gpui_kit::http_client::{AsyncBody, HttpClient, Request, Response, Url, http:
 use crate::db::{self, Details, Item};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::{Theme, ThemeMode, ThemeRegistry};
-use gpui_kit::{App, AssetSource, Context, IntoElement, Render, SharedString, Window};
+use gpui_kit::{App, AssetSource, Context, IntoElement, Render, SharedString, Styled, Window};
 use std::borrow::Cow;
 
 /// Text that draws on its own, for what changes all the time, like the time, so that the rest

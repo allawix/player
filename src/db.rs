@@ -1,7 +1,7 @@
 //! The player's data, in one SQLite file: sources, their categories and items, the TV guide,
 //! favorites and watch history.
 
-use rusqlite::{Connection, OptionalExtension, Params, Row, TransactionBehavior, params};
+use rusqlite::{Connection, Params, Row, TransactionBehavior, params};
 use std::path::PathBuf;
 use std::sync::LazyLock;
 use std::sync::mpsc::{self, Sender};
