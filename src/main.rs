@@ -9,6 +9,8 @@ mod db;
 mod dialog;
 mod library;
 mod mpv;
+#[cfg(target_os = "linux")]
+mod mpris;
 mod tv;
 mod ui;
 mod video;
@@ -153,6 +155,8 @@ impl Player {
             }
         })
         .detach();
+        #[cfg(target_os = "linux")]
+        mpris::start(window, cx);
 
         let mut player = Self {
             video,
