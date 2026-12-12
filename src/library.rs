@@ -225,7 +225,7 @@ impl Player {
         let title = match &self.view {
             View::Favorites => "Favorites".to_string(),
             View::Recent => "Continue watching".to_string(),
-            View::Source { open: Some(item), .. } => item.title.clone(),
+            View::Source { open: Some(series), .. } if series.kind == Kind::Series => series.title.clone(),
             View::Source { category: Some((_, name)), .. } => name.clone(),
             View::Source { kind, .. } => kind.label().to_string(),
         };
@@ -260,7 +260,9 @@ impl Player {
     /// switch to another without leaving the video.
     fn category_menu(&self, title: String, cx: &Context<Self>) -> AnyElement {
         let button = Button::new("category").ghost().flex_1().min_w_0().justify_start().label(title);
-        let (View::Source { category, open: None, .. }, false) = (&self.view, self.categories.is_empty()) else {
+        let (View::Source { category, open: None | Some(Item { kind: Kind::Movie, .. }), .. }, false) =
+            (&self.view, self.categories.is_empty())
+        else {
             return button.into_any_element();
         };
         let selected = category.as_ref().map(|(key, _)| key.clone());

@@ -218,9 +218,8 @@ impl Player {
         self.rows = match &self.view {
             View::Favorites => self.db.favorites(&query),
             View::Recent => self.db.recent(&query),
-            // A movie's page has no list.
-            View::Source { open: Some(item), .. } if item.kind == Kind::Movie => Vec::new(),
-            View::Source { id, open: Some(series), .. } => {
+            // A movie's list is the movies it was opened from, to switch to another while one plays.
+            View::Source { id, open: Some(series), .. } if series.kind == Kind::Series => {
                 self.seasons = self.db.seasons(series.id);
                 let season = self.season.or(self.seasons.first().copied()).unwrap_or_default();
                 self.db.items(*id, Kind::Episode, None, Some((series.id, season)), &query)
@@ -259,9 +258,10 @@ impl Player {
     /// Opens a series or a movie, or plays an item: whatever the row is.
     fn activate(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
         let item = self.rows[row].clone();
-        match item.kind {
-            Kind::Series | Kind::Movie => self.open(item, window, cx),
-            Kind::Live | Kind::Video | Kind::Episode => self.play(row, cx),
+        // A movie picked beside the video plays at once; elsewhere it opens its page.
+        match (item.kind, self.playing.is_some()) {
+            (Kind::Series, _) | (Kind::Movie, false) => self.open(item, window, cx),
+            (Kind::Live | Kind::Video | Kind::Episode | Kind::Movie, _) => self.play(row, cx),
         }
     }
 
@@ -319,12 +319,16 @@ impl Player {
     }
 
     /// Plays the item in a row. Episodes and playlist videos queue the ones after them, so they
-    /// play on in order.
+    /// play on in order. A movie becomes the one whose page shows once it stops.
     fn play(&mut self, row: usize, cx: &mut Context<Self>) {
         let item = self.rows[row].clone();
-        let next = match item.kind {
-            Kind::Episode | Kind::Video => &self.rows[row + 1..],
-            Kind::Live | Kind::Movie | Kind::Series => &[],
+        let next = match (item.kind, &mut self.view) {
+            (Kind::Episode | Kind::Video, _) => &self.rows[row + 1..],
+            (Kind::Movie, View::Source { open, .. }) => {
+                *open = Some(item.clone());
+                &[]
+            }
+            (Kind::Live | Kind::Movie | Kind::Series, _) => &[],
         };
         self.start(item, &next.to_vec(), cx);
     }
