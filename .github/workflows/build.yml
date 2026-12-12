@@ -41,11 +41,15 @@ jobs:
         with:
           cache-on-failure: true
 
-      # libmpv, and what GPUI draws and takes input with on X11 and Wayland.
+      # libmpv, and what GPUI draws and takes input with on X11 and Wayland. Installed once, then
+      # restored from the cache. Raise `version` to install them afresh.
       - name: Get libraries
-        run: >
-          sudo apt-get update && sudo apt-get install -y libmpv-dev libwayland-dev libegl-dev libxcb1-dev
-          libxkbcommon-dev libxkbcommon-x11-dev libfontconfig-dev libfreetype-dev
+        uses: awalsh128/cache-apt-pkgs-action@v2
+        with:
+          packages: >-
+            libmpv-dev libwayland-dev libegl-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+            libfontconfig-dev libfreetype-dev
+          version: 1
 
       - run: cargo build --release && strip target/release/player
       - uses: actions/upload-artifact@v7
