@@ -11,7 +11,7 @@ use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::slider::Slider;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme, Selectable, Sizable, h_flex, v_flex};
-use gpui_kit::{Action, Anchor, Context, Div, FontWeight, Window, div, prelude::*, px};
+use gpui_kit::{Action, Anchor, Context, Div, FontWeight, PathPromptOptions, Window, div, prelude::*, px};
 use std::sync::Arc;
 
 impl Player {
@@ -20,6 +20,8 @@ impl Player {
         let mpv = &self.video.mpv;
         let (position, duration) = (mpv.number("time-pos"), mpv.number("duration"));
         let live = self.playing.as_ref().is_some_and(|item| item.kind == Kind::Live);
+        // Movies and episodes can take audio and subtitles from files.
+        let files = self.playing.as_ref().is_some_and(|item| matches!(item.kind, Kind::Movie | Kind::Episode));
         let (muted, paused) = (mpv.flag("mute"), mpv.flag("pause"));
         // A playlist's name for what plays, but mpv's for a video added by its address, which
         // names it better than the address does.
@@ -118,7 +120,7 @@ impl Player {
                             .ghost()
                             .icon(IconName::Captions)
                             .tooltip("Audio and subtitles")
-                            .dropdown_menu_with_anchor(Anchor::BottomRight, tracks_menu(self.video.mpv.clone())),
+                            .dropdown_menu_with_anchor(Anchor::BottomRight, tracks_menu(self.video.mpv.clone(), files)),
                     )
                     .child(
                         button(
@@ -144,9 +146,10 @@ impl Player {
     }
 }
 
-/// The menu of the playing video's audio tracks and subtitles, with the ones playing ticked.
-/// It's built as it opens, from the tracks of what plays then.
-fn tracks_menu(mpv: Arc<Mpv>) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+/// The menu of the playing video's audio tracks and subtitles, with the ones playing ticked,
+/// and, with `files`, a way to add either from a file. It's built as it opens, from the tracks
+/// of what plays then.
+fn tracks_menu(mpv: Arc<Mpv>, files: bool) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     move |menu, _, _| {
         let pick = |menu: PopupMenu, property: &'static str, (id, label, playing): (String, String, bool)| {
             let mpv = mpv.clone();
@@ -156,11 +159,30 @@ fn tracks_menu(mpv: Arc<Mpv>) -> impl Fn(PopupMenu, &mut Window, &mut Context<Po
         };
         let menu = menu.min_w(px(240.)).max_h(px(480.)).scrollable(true).label("Audio");
         let menu = tracks(&mpv, "audio").into_iter().fold(menu, |menu, track| pick(menu, "aid", track));
+        let menu = menu.when(files, |menu| menu.item(add_file(mpv.clone(), "audio-add")));
         let subtitles = tracks(&mpv, "sub");
         let off = !subtitles.iter().any(|(_, _, playing)| *playing);
         let menu = pick(menu.separator().label("Subtitles"), "sid", ("no".into(), "Off".into(), off));
-        subtitles.into_iter().fold(menu, |menu, track| pick(menu, "sid", track))
+        let menu = subtitles.into_iter().fold(menu, |menu, track| pick(menu, "sid", track));
+        menu.when(files, |menu| menu.item(add_file(mpv.clone(), "sub-add")))
     }
+}
+
+/// A menu item that asks for a file, then has mpv add it to the video as a track and play it:
+/// `add` is `audio-add` or `sub-add`.
+fn add_file(mpv: Arc<Mpv>, add: &'static str) -> PopupMenuItem {
+    PopupMenuItem::new("From a file…").icon(IconName::Folder).on_click(move |_, _, cx| {
+        let options = PathPromptOptions { files: true, directories: false, multiple: false, prompt: None };
+        let (paths, mpv) = (cx.prompt_for_paths(options), mpv.clone());
+        cx.spawn(async move |_| {
+            if let Ok(Ok(Some(paths))) = paths.await {
+                for path in paths {
+                    mpv.command(&[add, &path.to_string_lossy(), "select"]);
+                }
+            }
+        })
+        .detach();
+    })
 }
 
 /// The tracks of one type, "audio" or "sub": each one's mpv id and label, and whether it plays.

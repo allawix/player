@@ -619,6 +619,9 @@ impl Render for Player {
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus, cx);
+                    // A click pauses or plays. A double click's first click did that, so its
+                    // second undoes it as it goes fullscreen.
+                    this.video.mpv.command(&["cycle", "pause"]);
                     if event.click_count == 2 {
                         window.toggle_fullscreen();
                     }
