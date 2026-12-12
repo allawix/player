@@ -113,7 +113,7 @@ impl Player {
                             .icon(IconName::Captions)
                             .tooltip("Audio and subtitles")
                             .tooltip_placement(Placement::Left)
-                            .on_click(cx.listener(|this, _, _, cx| crate::dialog::tracks(this.video.mpv.clone(), cx))),
+                            .on_click(cx.listener(|this, _, window, cx| crate::dialog::tracks(this.video.mpv.clone(), window, cx))),
                     )
                     .child(
                         button(

@@ -96,7 +96,7 @@ impl Player {
                             .ghost()
                             .icon(IconName::Settings)
                             .tooltip("Settings")
-                            .on_click(|_, _, cx| dialog::settings(cx)),
+                            .on_click(|_, window, cx| dialog::settings(window, cx)),
                     ),
             )
             .child(
@@ -158,17 +158,17 @@ impl Player {
             let (adder, remover, info) = (player.clone(), player.clone(), home.clone());
             let id = home.id;
             menu.separator()
-                .item(PopupMenuItem::new("Add playlist…").icon(IconName::Plus).on_click(move |_, _, cx| {
-                    dialog::add(adder.clone(), cx);
+                .item(PopupMenuItem::new("Add playlist…").icon(IconName::Plus).on_click(move |_, window, cx| {
+                    dialog::add(adder.clone(), window, cx);
                 }))
                 .when(home.kind != SourceKind::Playlist, |menu| {
-                    menu.item(PopupMenuItem::new("Playlist info…").icon(IconName::Info).on_click(move |_, _, cx| {
-                        dialog::info(info.clone(), cx);
+                    menu.item(PopupMenuItem::new("Playlist info…").icon(IconName::Info).on_click(move |_, window, cx| {
+                        dialog::info(info.clone(), window, cx);
                     }))
                 })
                 .item(PopupMenuItem::new(format!("Remove “{}”…", home.name)).icon(IconName::Trash).danger().on_click(
-                    move |_, _, cx| {
-                        remover.update(cx, |this, cx| this.confirm_remove(id, cx)).ok();
+                    move |_, window, cx| {
+                        remover.update(cx, |this, cx| this.confirm_remove(id, window, cx)).ok();
                     },
                 ))
         }

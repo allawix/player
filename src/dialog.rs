@@ -1,7 +1,6 @@
 //! Dialogs: adding a playlist, confirming a removal, settings, audio and subtitles, and a
-//! playlist's info. Each is a window of its own, which each platform shows as a native modal
-//! dialog over the player, since the video's native surface would cover anything drawn inside
-//! the player's window.
+//! playlist's info, as GPUI Kit dialogs over the player. The video hides while one is open,
+//! since its native surface would cover it.
 
 use crate::db::{self, Db, Source, SourceKind};
 use crate::mpv::Mpv;
@@ -10,16 +9,15 @@ use gpui_kit::component::description_list::DescriptionList;
 use gpui_kit::component::spinner::Spinner;
 use std::sync::Arc;
 use gpui_kit::component::alert::Alert;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::form::{Field, Form};
-use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::radio::RadioGroup;
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
-use gpui_kit::{
-    App, Bounds, Context, Div, Entity, FontWeight, SharedString, Subscription, TitlebarOptions, WeakEntity, Window,
-    WindowBounds, WindowKind, WindowOptions, div, prelude::*, px, size,
-};
+use gpui_kit::component::dialog::{Dialog, DialogClose, DialogFooter};
+use gpui_kit::component::{ActiveTheme, WindowExt, h_flex, v_flex};
+use gpui_kit::{AnyView, App, Context, Entity, SharedString, Subscription, WeakEntity, Window, div, prelude::*, px};
+use std::rc::Rc;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Method {
@@ -67,21 +65,34 @@ pub struct AddDialog {
     _subscriptions: Vec<Subscription>,
 }
 
-/// A dialog window's options: native modal, its title, and its width in logical pixels. Its
-/// height follows its content, through `page`.
-fn options(title: &'static str, width: f32, cx: &App) -> WindowOptions {
-    WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(width), px(200.)), cx))),
-        titlebar: Some(TitlebarOptions { title: Some(title.into()), ..Default::default() }),
-        kind: WindowKind::Dialog,
-        is_resizable: false,
-        ..Default::default()
-    }
+/// Opens a dialog of a title and a view, closed by its Done button, Escape, or a click outside.
+fn show(title: &'static str, view: impl Into<AnyView>, window: &mut Window, cx: &mut App) {
+    let view = view.into();
+    window.open_dialog(cx, move |dialog: Dialog, _, _| {
+        dialog
+            .title(title)
+            .child(view.clone())
+            .footer(DialogFooter::new().child(DialogClose::new().trigger(|button| button.primary().label("Done"))))
+    });
 }
 
-pub fn add(player: WeakEntity<Player>, cx: &mut App) {
-    let options = options("Add playlist", 480., cx);
-    gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| AddDialog::new(player, window, cx))).detach();
+pub fn add(player: WeakEntity<Player>, window: &mut Window, cx: &mut App) {
+    let form = cx.new(|cx| AddDialog::new(player, window, cx));
+    window.open_dialog(cx, move |dialog: Dialog, _, cx| {
+        let form = form.clone();
+        let busy = form.read(cx).busy;
+        dialog.title("Add playlist").child(form.clone()).footer(
+            DialogFooter::new()
+                .child(DialogClose::new().trigger(|button| button.ghost().label("Cancel")))
+                .child(
+                    Button::new("add")
+                        .primary()
+                        .label("Add playlist")
+                        .loading(busy)
+                        .on_click(move |_, window, cx| form.update(cx, |form, cx| form.add(window, cx))),
+                ),
+        )
+    });
 }
 
 impl AddDialog {
@@ -193,7 +204,7 @@ impl AddDialog {
             this.update_in(cx, |this, window, cx| match result {
                 Ok(id) => {
                     this.player.update(cx, |player, cx| player.added(id, cx)).ok();
-                    window.remove_window();
+                    window.close_dialog(cx);
                 }
                 Err(error) => {
                     this.busy = false;
@@ -228,17 +239,9 @@ impl Render for AddDialog {
         });
         let selected = Method::ALL.iter().position(|method| *method == self.method).unwrap_or_default();
 
-        let content = v_flex()
-            .key_context("AddDialog")
-            .on_action(cx.listener(|_, _: &Escape, window, _| window.remove_window()))
-            .p_5()
+        v_flex()
             .gap_4()
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Add playlist"))
-                    .child(div().text_sm().text_color(cx.theme().muted_foreground).child(self.method.help())),
-            )
+            .child(div().text_sm().text_color(cx.theme().muted_foreground).child(self.method.help()))
             .child(
                 TabBar::new("method")
                     .segmented()
@@ -249,20 +252,6 @@ impl Render for AddDialog {
             )
             .child(Form::new().children(fields).child(Field::new().label(name).child(Input::new(&self.name))))
             .children(notice)
-            .child(
-                h_flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(Button::new("cancel").ghost().label("Cancel").on_click(|_, window, _| window.remove_window()))
-                    .child(
-                        Button::new("add")
-                            .primary()
-                            .label("Add playlist")
-                            .loading(self.busy)
-                            .on_click(cx.listener(|this, _, window, cx| this.add(window, cx))),
-                    ),
-            );
-        page(content, cx)
     }
 }
 
@@ -271,46 +260,24 @@ pub fn confirm(
     title: String,
     message: &'static str,
     action: &'static str,
-    confirmed: impl FnOnce(&mut App) + 'static,
+    confirmed: impl Fn(&mut App) + 'static,
+    window: &mut Window,
     cx: &mut App,
 ) {
-    let options = options("Confirm", 420., cx);
-    let confirm = Confirm { title: title.into(), message, action, confirmed: Some(Box::new(confirmed)) };
-    gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| confirm)).detach();
-}
-
-struct Confirm {
-    title: SharedString,
-    message: &'static str,
-    action: &'static str,
-    confirmed: Option<Box<dyn FnOnce(&mut App)>>,
-}
-
-impl Render for Confirm {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = v_flex()
-            .key_context("Confirm")
-            .on_action(cx.listener(|_, _: &Escape, window, _| window.remove_window()))
-            .p_5()
-            .gap_2()
-            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(self.title.clone()))
-            .child(div().text_sm().text_color(cx.theme().muted_foreground).child(self.message))
-            .child(
-                h_flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(Button::new("cancel").ghost().label("Cancel").on_click(|_, window, _| window.remove_window()))
-                    .child(Button::new("confirm").danger().label(self.action).on_click(cx.listener(
-                        |this, _, window, cx| {
-                            if let Some(confirmed) = this.confirmed.take() {
-                                confirmed(cx);
-                            }
-                            window.remove_window();
-                        },
-                    ))),
-            );
-        page(content, cx)
-    }
+    let confirmed = Rc::new(confirmed);
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let confirmed = confirmed.clone();
+        alert
+            .title(title.clone())
+            .description(message)
+            .confirm()
+            .ok_text(action)
+            .ok_variant(ButtonVariant::Danger)
+            .on_ok(move |_, _, cx| {
+                confirmed(cx);
+                true
+            })
+    });
 }
 
 /// The setting for how Xtream channels play: empty for MPEG-TS, the default, or "hls".
@@ -318,9 +285,9 @@ pub const LIVE_FORMAT: &str = "live_format";
 /// The setting for the theme: empty to follow the system, the default, or "light" or "dark".
 pub const THEME: &str = "theme";
 
-pub fn settings(cx: &mut App) {
-    let options = options("Settings", 440., cx);
-    gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| Settings { db: Db::open() })).detach();
+pub fn settings(window: &mut Window, cx: &mut App) {
+    let settings = cx.new(|_| Settings { db: Db::open() });
+    show("Settings", settings, window, cx);
 }
 
 /// The player's settings. Each change is saved at once, and applies from the next channel.
@@ -348,35 +315,21 @@ impl Render for Settings {
                 this.db.set_setting(LIVE_FORMAT, if *index == 1 { "hls" } else { "" });
                 cx.notify();
             }));
-        let content = v_flex()
-            .key_context("Settings")
-            .on_action(cx.listener(|_, _: &Escape, window, _| window.remove_window()))
-            .p_5()
-            .gap_4()
-            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Settings"))
-            .child(
-                Form::new().child(Field::new().label("Appearance").child(appearance)).child(
-                    Field::new()
-                        .label("Live channels")
-                        .description(
-                            "How Xtream Codes channels play. MPEG-TS starts faster and is steadier; \
-                             HLS helps where a provider blocks or cuts TS streams.",
-                        )
-                        .child(format),
-                ),
-            )
-            .child(
-                h_flex()
-                    .justify_end()
-                    .child(Button::new("done").primary().label("Done").on_click(|_, window, _| window.remove_window())),
-            );
-        page(content, cx)
+        Form::new().child(Field::new().label("Appearance").child(appearance)).child(
+            Field::new()
+                .label("Live channels")
+                .description(
+                    "How Xtream Codes channels play. MPEG-TS starts faster and is steadier; \
+                     HLS helps where a provider blocks or cuts TS streams.",
+                )
+                .child(format),
+        )
     }
 }
 
-pub fn tracks(mpv: Arc<Mpv>, cx: &mut App) {
-    let options = options("Audio and subtitles", 420., cx);
-    gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| Tracks { mpv })).detach();
+pub fn tracks(mpv: Arc<Mpv>, window: &mut Window, cx: &mut App) {
+    let tracks = cx.new(|_| Tracks { mpv });
+    show("Audio and subtitles", tracks, window, cx);
 }
 
 /// The playing video's audio tracks and subtitles, to pick from. A pick applies at once.
@@ -429,29 +382,15 @@ impl Render for Tracks {
                 this.mpv.command(&["set", "sid", &subtitle_ids[*index]]);
                 cx.notify();
             }));
-        let content = v_flex()
-            .key_context("Tracks")
-            .on_action(cx.listener(|_, _: &Escape, window, _| window.remove_window()))
-            .p_5()
-            .gap_4()
-            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Audio and subtitles"))
-            .child(
-                Form::new()
-                    .child(Field::new().label("Audio").child(audio))
-                    .child(Field::new().label("Subtitles").child(subtitles)),
-            )
-            .child(
-                h_flex()
-                    .justify_end()
-                    .child(Button::new("done").primary().label("Done").on_click(|_, window, _| window.remove_window())),
-            );
-        page(content, cx)
+        Form::new()
+            .child(Field::new().label("Audio").child(audio))
+            .child(Field::new().label("Subtitles").child(subtitles))
     }
 }
 
-pub fn info(source: Source, cx: &mut App) {
-    let options = options("Playlist info", 440., cx);
-    gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Info::new(source, window, cx))).detach();
+pub fn info(source: Source, window: &mut Window, cx: &mut App) {
+    let info = cx.new(|cx| Info::new(source, window, cx));
+    show("Playlist info", info, window, cx);
 }
 
 /// A TV playlist's state: when it was last downloaded and, for an Xtream account, the account
@@ -511,35 +450,10 @@ impl Render for Info {
             (Some(Err(error)), _) => Some(Alert::error("account", error.clone()).title("Couldn't reach the provider").into_any_element()),
             _ => None,
         };
-        let content = v_flex()
-            .key_context("Info")
-            .on_action(cx.listener(|_, _: &Escape, window, _| window.remove_window()))
-            .p_5()
+        v_flex()
             .gap_4()
-            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(source.name.clone()))
+            .child(div().font_weight(gpui_kit::FontWeight::SEMIBOLD).child(source.name.clone()))
             .child(list)
             .children(account)
-            .child(
-                h_flex()
-                    .justify_end()
-                    .child(Button::new("done").primary().label("Done").on_click(|_, window, _| window.remove_window())),
-            );
-        page(content, cx)
     }
-}
-
-/// A dialog's page: its content at the height it needs, with the window made that tall, so
-/// nothing is cut off whatever the fields, messages and fonts.
-fn page(content: Div, cx: &App) -> Div {
-    div()
-        .size_full()
-        .bg(cx.theme().background)
-        .text_color(cx.theme().foreground)
-        .child(content)
-        .on_children_prepainted(|bounds, window, cx| {
-            let (height, viewport) = (bounds[0].size.height, window.viewport_size());
-            if height.round() != viewport.height.round() {
-                window.defer(cx, move |window, _| window.resize(size(viewport.width, height)));
-            }
-        })
 }

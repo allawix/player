@@ -17,7 +17,7 @@ use db::{Db, Item, Kind, Source, SourceKind};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Escape, InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
-use gpui_kit::component::ActiveTheme;
+use gpui_kit::component::{ActiveTheme, WindowExt};
 use gpui_kit::{
     App, Bounds, Context, Entity, FocusHandle, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, ScrollEvent,
     Subscription, UniformListScrollHandle, Window, WindowBounds, WindowOptions, actions, div, point, prelude::*, px,
@@ -452,14 +452,14 @@ impl Player {
     }
 
     /// Asks, in a dialog, before removing a playlist and everything it has.
-    fn confirm_remove(&self, id: i64, cx: &mut Context<Self>) {
+    fn confirm_remove(&self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         let player = cx.weak_entity();
         let title = format!("Remove “{}”?", self.source(id).name);
         let message = "Its channels, favorites and history go with it.";
         let remove = move |cx: &mut App| {
             player.update(cx, |this, cx| this.remove_source(id, cx)).ok();
         };
-        dialog::confirm(title, message, "Remove", remove, cx);
+        dialog::confirm(title, message, "Remove", remove, window, cx);
     }
 
     fn remove_source(&mut self, id: i64, cx: &mut Context<Self>) {
@@ -571,14 +571,16 @@ impl Render for Player {
         let viewport = window.viewport_size();
         let controls = px(if fullscreen { 0. } else { CONTROLS });
         // The video's native surface goes where its element is laid out below: the main area
-        // while watching, the mini player while browsing, or nowhere much while nothing plays.
-        let area = match (watching, self.playing.is_some()) {
-            (true, _) => {
+        // while watching, the mini player while browsing, or nowhere much while nothing plays
+        // or a dialog is open, as it would cover the dialog.
+        let shown = self.playing.is_some() && !window.has_active_dialog(cx);
+        let area = match (watching, shown) {
+            (true, true) => {
                 let left = px(if list { PANEL } else { 0. });
                 Bounds::new(point(left, px(0.)), size(viewport.width - left, viewport.height - controls))
             }
             (false, true) => Bounds::new(point(px(0.), viewport.height - controls - px(MINI)), size(px(NAV), px(MINI))),
-            (false, false) => Bounds::new(point(px(0.), px(0.)), size(px(1.), px(1.))),
+            (_, false) => Bounds::new(point(px(0.), px(0.)), size(px(1.), px(1.))),
         };
         self.video.resize(area, window.scale_factor());
         // Posters as wide as the grid's cells fit on each line of the main area.
@@ -697,19 +699,8 @@ fn main() {
             KeyBinding::new("/", FocusSearch, player),
             KeyBinding::new("ctrl-f", FocusSearch, Some("Player")),
             KeyBinding::new("cmd-f", FocusSearch, Some("Player")),
-            KeyBinding::new("escape", Escape, Some("AddDialog")),
-            KeyBinding::new("escape", Escape, Some("Confirm")),
-            KeyBinding::new("escape", Escape, Some("Settings")),
-            KeyBinding::new("escape", Escape, Some("Tracks")),
-            KeyBinding::new("escape", Escape, Some("Info")),
         ]);
-        // Closing the player quits, but closing a dialog over it doesn't.
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
+        cx.on_window_closed(|cx, _| cx.quit()).detach();
 
         let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
         let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() };
