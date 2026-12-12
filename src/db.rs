@@ -508,8 +508,9 @@ impl Db {
     }
 
     /// The item that plays from an address, such as the one mpv moved on to in its queue.
+    /// The item at an address. A series has none, so an empty address is no item's.
     pub fn item_by_url(&self, url: &str) -> Option<Item> {
-        self.select(&format!("SELECT {ITEM} FROM items WHERE url = ?1 LIMIT 1"), [url]).pop()
+        self.select(&format!("SELECT {ITEM} FROM items WHERE url = ?1 AND url != '' LIMIT 1"), [url]).pop()
     }
 
     pub fn favorites(&self, query: &str) -> Vec<Item> {

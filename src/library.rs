@@ -1,10 +1,10 @@
-//! The library. While browsing: a navigation column on the left, with the playlist switcher,
-//! the kinds of item and their categories, and the mini player at its bottom, then the main
-//! area with a list of channels, a grid of posters, or a movie's or series' page. While
-//! watching: a list beside the video, to switch channels or episodes.
+//! The library. While nothing plays: a navigation column on the left, with the playlist
+//! switcher and the kinds of item and their categories, then the main area with a list of
+//! channels, a grid of posters, or a movie's or series' page. While something plays: a list
+//! beside the video, to switch channels or episodes.
 
 use crate::db::{Item, Kind, SourceKind};
-use crate::{MINI, NAV, PANEL, Player, View, dialog, source_icon, source_view, ui};
+use crate::{NAV, PANEL, Player, View, dialog, source_icon, source_view, ui};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::avatar::Avatar;
@@ -41,9 +41,9 @@ pub fn columns(width: Pixels) -> usize {
 }
 
 impl Player {
-    /// The navigation column: the playlist switcher, favorites and history, the playlist's kinds
-    /// of item and their categories, and the mini player while something plays.
-    pub(crate) fn nav(&self, video: Div, cx: &Context<Self>) -> Div {
+    /// The navigation column: the playlist switcher, favorites and history, and the playlist's
+    /// kinds of item and their categories.
+    pub(crate) fn nav(&self, cx: &Context<Self>) -> Div {
         let theme = cx.theme();
         let home = self.source(self.home);
         let (kind, category) = match &self.view {
@@ -117,11 +117,6 @@ impl Player {
                 nav.child(heading("Categories")).child(self.scrolling(categories, &self.categories_scroll).px_2())
             })
             .when(self.categories.is_empty(), |nav| nav.child(div().flex_1()))
-            // The mini player: the video's surface sits over this, and a click opens the video.
-            .child(match self.playing.is_some() {
-                true => video.w(px(NAV)).h(px(MINI)).flex_none().cursor_pointer(),
-                false => video.size_0(),
-            })
     }
 
     /// One row of the categories: all of them first, then each.
@@ -251,8 +246,8 @@ impl Player {
                         Button::new("library")
                             .ghost()
                             .icon(IconName::ChevronLeft)
-                            .tooltip("Back to the library")
-                            .on_click(cx.listener(|this, _, _, cx| this.watch(false, cx))),
+                            .tooltip("Close the video")
+                            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
                     )
                     .child(self.category_menu(title, cx))
                     .child(div().text_xs().text_color(theme.muted_foreground).child(self.rows.len().to_string())),
@@ -558,8 +553,9 @@ impl Player {
         let theme = cx.theme();
         let item = &self.rows[index];
         let id = item.id;
-        let wide = !self.watching;
+        let wide = self.playing.is_none();
         let playing = self.playing.as_ref().is_some_and(|playing| playing.id == id);
+        let last = self.last == Some(id);
         let now = crate::db::now();
         let programs = match item.kind {
             Kind::Live => self.db.now_next(item.source_id, &item.epg_id),
@@ -587,7 +583,7 @@ impl Player {
         ListItem::new(SharedString::from(format!("item-{id}")))
             .group("row")
             .h(px(if wide { ROW } else { PANEL_ROW }))
-            .selected(playing)
+            .selected(last)
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.activate(index, window, cx)))
             .child(
                 h_flex()

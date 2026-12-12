@@ -37,10 +37,8 @@ actions!(
 
 /// Height of the controls under the video, in logical pixels.
 const CONTROLS: f32 = 84.;
-/// Width of the navigation column while browsing, and the height of the mini player at its
-/// bottom, in the video's shape.
+/// Width of the navigation column while browsing.
 const NAV: f32 = 256.;
-const MINI: f32 = NAV * 9. / 16.;
 /// Width of the list beside the video while watching.
 const PANEL: f32 = 360.;
 /// The seek bar's steps: a thousandth of the video each.
@@ -77,8 +75,8 @@ struct Player {
     resume: Option<f64>,
     /// When the playing item's position was last saved.
     saved: Instant,
-    /// Whether the video fills the window, rather than the library with the video small in it.
-    watching: bool,
+    /// The item played last, still marked in the lists once it stops.
+    last: Option<i64>,
     /// Whether the list shows beside the video while watching.
     list: bool,
     /// How many posters fit on a line of the grid, at the window's width.
@@ -170,7 +168,7 @@ impl Player {
             path: String::new(),
             resume: None,
             saved: Instant::now(),
-            watching: false,
+            last: None,
             list: true,
             columns: 1,
             loading: Vec::new(),
@@ -297,17 +295,18 @@ impl Player {
         self.reload(cx);
     }
 
-    /// Goes back: out of fullscreen, from the video to the library, or from a series or movie
-    /// to the list it was opened from.
+    /// Goes back: out of fullscreen, from the video to the library, which stops it, or from a
+    /// series or movie to the list it was opened from.
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match (window.is_fullscreen(), self.watching, &mut self.view) {
-            (true, _, _) => window.toggle_fullscreen(),
-            (false, true, _) => self.watching = false,
-            (false, false, View::Source { open, .. }) if open.is_some() => {
-                *open = None;
-                self.clear_search(window, cx);
+        match (window.is_fullscreen(), self.playing.is_some()) {
+            (true, _) => window.toggle_fullscreen(),
+            (false, true) => self.close(window, cx),
+            (false, false) => {
+                if let View::Source { open: open @ Some(_), .. } = &mut self.view {
+                    *open = None;
+                    self.clear_search(window, cx);
+                }
             }
-            (false, false, _) => {}
         }
         cx.notify();
     }
@@ -348,9 +347,30 @@ impl Player {
         // Says what's on, as a TV does, which matters most in fullscreen, where nothing else does.
         mpv.command(&["show-text", &item.title, "2500"]);
         self.db.watched(item.id);
+        self.last = Some(item.id);
         self.playing = Some(item);
-        self.watching = true;
         cx.notify();
+    }
+
+    /// Stops playing, after saving where the video was so it resumes there, and goes back to
+    /// the library.
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_progress();
+        self.video.mpv.command(&["stop"]);
+        (self.playing, self.resume) = (None, None);
+        if window.is_fullscreen() {
+            window.toggle_fullscreen();
+        }
+        cx.notify();
+    }
+
+    /// Saves how far into the video playing it is, for videos that have an end.
+    fn save_progress(&mut self) {
+        let (position, duration) = (self.video.mpv.number("time-pos"), self.video.mpv.number("duration"));
+        if let Some(item) = self.playing.as_ref().filter(|item| item.kind != Kind::Live && duration > 0.) {
+            self.db.save_progress(item.id, position, duration);
+            self.saved = Instant::now();
+        }
     }
 
     /// Plays the item `step` rows away from the one playing, so channels can be flipped through,
@@ -385,11 +405,6 @@ impl Player {
 
     fn toggle_list(&mut self, cx: &mut Context<Self>) {
         self.list = !self.list;
-        cx.notify();
-    }
-
-    fn watch(&mut self, watching: bool, cx: &mut Context<Self>) {
-        self.watching = watching;
         cx.notify();
     }
 
@@ -514,7 +529,7 @@ impl Player {
     /// is, and saves the title that a playlist video's stream reports.
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.notify();
-        let mpv = &self.video.mpv;
+        let mpv = self.video.mpv.clone();
         let path = mpv.text("path");
         if path != self.path {
             self.path = path.clone();
@@ -524,15 +539,12 @@ impl Player {
                 self.playing = Some(item);
             }
         }
-        let (position, duration) = (mpv.number("time-pos"), mpv.number("duration"));
-        if let Some(resume) = self.resume.filter(|_| duration > 0.) {
+        if let Some(resume) = self.resume.filter(|_| mpv.number("duration") > 0.) {
             mpv.command(&["seek", &resume.to_string(), "absolute"]);
             self.resume = None;
         }
-        let playing = self.playing.as_ref().filter(|item| item.kind != Kind::Live && duration > 0.);
-        if let Some(item) = playing.filter(|_| self.saved.elapsed() > Duration::from_secs(10)) {
-            self.db.save_progress(item.id, position, duration);
-            self.saved = Instant::now();
+        if self.saved.elapsed() > Duration::from_secs(10) {
+            self.save_progress();
         }
 
         let (percent, volume) = (mpv.number("percent-pos") as f32, mpv.number("volume") as f32);
@@ -566,21 +578,19 @@ impl Render for Player {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Fullscreen is the video alone: mpv shows the time on it when the pointer moves.
         let fullscreen = window.is_fullscreen();
-        let watching = self.watching || fullscreen;
+        // Something playing is something watched: leaving the video stops it.
+        let watching = self.playing.is_some();
         let list = self.list && watching && !fullscreen;
         let viewport = window.viewport_size();
         let controls = px(if fullscreen { 0. } else { CONTROLS });
-        // The video's native surface goes where its element is laid out below: the main area
-        // while watching, the mini player while browsing, or nowhere much while nothing plays
-        // or a dialog is open, as it would cover the dialog.
-        let shown = self.playing.is_some() && !window.has_active_dialog(cx);
-        let area = match (watching, shown) {
-            (true, true) => {
+        // The video's native surface goes where its element is laid out below, or nowhere much
+        // while nothing plays or a dialog is open, as it would cover the dialog.
+        let area = match watching && !window.has_active_dialog(cx) {
+            true => {
                 let left = px(if list { PANEL } else { 0. });
                 Bounds::new(point(left, px(0.)), size(viewport.width - left, viewport.height - controls))
             }
-            (false, true) => Bounds::new(point(px(0.), viewport.height - controls - px(MINI)), size(px(NAV), px(MINI))),
-            (_, false) => Bounds::new(point(px(0.), px(0.)), size(px(1.), px(1.))),
+            false => Bounds::new(point(px(0.), px(0.)), size(px(1.), px(1.))),
         };
         self.video.resize(area, window.scale_factor());
         // Posters as wide as the grid's cells fit on each line of the main area.
@@ -593,10 +603,8 @@ impl Render for Player {
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus, cx);
-                    match (this.watching, event.click_count) {
-                        (false, _) => this.watch(true, cx),
-                        (true, 2) => window.toggle_fullscreen(),
-                        (true, _) => {}
+                    if event.click_count == 2 {
+                        window.toggle_fullscreen();
                     }
                 }),
             )
@@ -608,15 +616,16 @@ impl Render for Player {
                     cx.listener(|this, _: &MouseMoveEvent, _, _| this.video.mpv.command(&["show-progress"])),
                 )
             });
-        let body = match watching {
-            true => div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .when(list, |body| body.child(self.panel(cx)))
-                .child(video.flex_1().h_full()),
-            false => div().flex_1().min_h_0().flex().child(self.nav(video, cx)).child(self.browse(cx)),
-        };
+        let body = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .when(list, |body| body.child(self.panel(cx)))
+            .when(!watching, |body| body.child(self.nav(cx)).child(self.browse(cx)))
+            .child(match watching {
+                true => video.flex_1().h_full(),
+                false => video.size_0(),
+            });
 
         div()
             .key_context("Player")
@@ -627,10 +636,7 @@ impl Render for Player {
             .on_action(cx.listener(|this, _: &VolumeUp, _, _| this.change_volume(5.)))
             .on_action(cx.listener(|this, _: &VolumeDown, _, _| this.change_volume(-5.)))
             .on_action(cx.listener(|this, _: &ToggleMute, _, _| this.toggle_mute()))
-            .on_action(cx.listener(|this, _: &ToggleFullscreen, window, cx| {
-                this.watch(true, cx);
-                window.toggle_fullscreen();
-            }))
+            .on_action(cx.listener(|_, _: &ToggleFullscreen, window, _| window.toggle_fullscreen()))
             .on_action(cx.listener(|this, _: &Back, window, cx| this.back(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleList, _, cx| this.toggle_list(cx)))
             .on_action(cx.listener(|this, _: &Next, _, cx| this.zap(1, cx)))
@@ -648,7 +654,7 @@ impl Render for Player {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(body)
-            .when(!fullscreen, |player| player.child(self.controls(cx)))
+            .when(!fullscreen && self.playing.is_some(), |player| player.child(self.controls(cx)))
     }
 }
 

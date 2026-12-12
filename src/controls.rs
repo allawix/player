@@ -128,34 +128,17 @@ impl Player {
                     .child(Slider::new(&self.volume).w_24().flex_none().mr_2())
                     .child(
                         button("fullscreen", IconName::Maximize, "Fullscreen", &ToggleFullscreen, Placement::Left)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.watch(true, cx);
-                                window.toggle_fullscreen();
-                            })),
+                            .on_click(|_, window, _| window.toggle_fullscreen()),
                     )
-                    // While watching: the list beside the video, and the way back to the library.
-                    // While browsing: the way to the video.
-                    .when(self.watching, |bar| {
-                        bar.child(
-                            button("list", IconName::PanelLeft, "List", &ToggleList, Placement::Left)
-                                .selected(self.list)
-                                .on_click(cx.listener(|this, _, _, cx| this.toggle_list(cx))),
-                        )
-                        .child(
-                            button("library", IconName::LayoutGrid, "Library", &Back, Placement::Left)
-                                .on_click(cx.listener(|this, _, _, cx| this.watch(false, cx))),
-                        )
-                    })
-                    .when(!self.watching, |bar| {
-                        bar.child(
-                            Button::new("watch")
-                                .ghost()
-                                .icon(IconName::MonitorPlay)
-                                .tooltip("Video")
-                                .tooltip_placement(Placement::Left)
-                                .on_click(cx.listener(|this, _, _, cx| this.watch(true, cx))),
-                        )
-                    }),
+                    .child(
+                        button("list", IconName::PanelLeft, "List", &ToggleList, Placement::Left)
+                            .selected(self.list)
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_list(cx))),
+                    )
+                    .child(
+                        button("close", IconName::Close, "Close", &Back, Placement::Left)
+                            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
+                    ),
             )
     }
 }
