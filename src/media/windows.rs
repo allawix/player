@@ -24,7 +24,8 @@ impl Controls {
 
     /// The window's controls, which the system tells of its buttons and of seeking.
     fn open(send: UnboundedSender<Command>, window: &Window) -> Result<Self> {
-        let RawWindowHandle::Win32(handle) = window.window_handle().unwrap().as_raw() else {
+        // GPUI's windows have a `window_handle` of their own: this is raw-window-handle's.
+        let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window).unwrap().as_raw() else {
             unreachable!("GPUI makes only Win32 windows on Windows")
         };
         let interop = factory::<SystemMediaTransportControls, ISystemMediaTransportControlsInterop>()?;
