@@ -244,16 +244,48 @@ impl Player {
             .border_color(theme.sidebar_border)
             .child(
                 h_flex()
-                    .h_10()
-                    .px_3()
-                    .gap_2()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(div().flex_1().min_w_0().truncate().child(title))
+                    .h_12()
+                    .px_2()
+                    .gap_1()
+                    .child(
+                        Button::new("library")
+                            .ghost()
+                            .icon(IconName::ChevronLeft)
+                            .tooltip("Back to the library")
+                            .on_click(cx.listener(|this, _, _, cx| this.watch(false, cx))),
+                    )
+                    .child(self.category_menu(title, cx))
                     .child(div().text_xs().text_color(theme.muted_foreground).child(self.rows.len().to_string())),
             )
             .child(div().px_2().pb_2().child(self.search_box(cx)))
             .child(self.rows_list(cx))
+    }
+
+    /// The list's title, which opens a menu of the kind's categories when there are any, to
+    /// switch to another without leaving the video.
+    fn category_menu(&self, title: String, cx: &Context<Self>) -> AnyElement {
+        let button = Button::new("category").ghost().flex_1().min_w_0().justify_start().label(title);
+        let (View::Source { category, open: None, .. }, false) = (&self.view, self.categories.is_empty()) else {
+            return button.into_any_element();
+        };
+        let selected = category.as_ref().map(|(key, _)| key.clone());
+        let choices: Vec<Option<(String, String)>> =
+            std::iter::once(None).chain(self.categories.iter().cloned().map(Some)).collect();
+        let player = cx.weak_entity();
+        button
+            .dropdown_caret(true)
+            .dropdown_menu(move |menu, _, _| {
+                let menu = menu.min_w(px(PANEL - 16.)).max_h(px(480.)).scrollable(true);
+                choices.iter().fold(menu, |menu, choice| {
+                    let (player, choice) = (player.clone(), choice.clone());
+                    let key = choice.as_ref().map(|(key, _)| key.clone());
+                    let name = choice.as_ref().map_or("All".to_string(), |(_, name)| name.clone());
+                    menu.item(PopupMenuItem::new(name).checked(key == selected).on_click(move |_, window, cx| {
+                        player.update(cx, |this, cx| this.show_category(choice.clone(), window, cx)).ok();
+                    }))
+                })
+            })
+            .into_any_element()
     }
 
     fn search_box(&self, cx: &Context<Self>) -> Input {
