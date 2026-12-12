@@ -3,7 +3,7 @@
 //! dialog over the player, since the video's native surface would cover anything drawn inside
 //! the player's window.
 
-use crate::db::{Db, Source, SourceKind};
+use crate::db::{self, Db, Source, SourceKind};
 use crate::mpv::Mpv;
 use crate::{Player, tv, ui};
 use gpui_kit::component::description_list::DescriptionList;
@@ -182,11 +182,10 @@ impl AddDialog {
         let job = cx.background_executor().spawn(async move {
             // A playlist of the user's own has nothing to download.
             let catalog = (source.kind != SourceKind::Playlist).then(|| tv::catalog(&source)).transpose()?;
-            let mut db = Db::open();
-            let id = db.add_source(&source);
-            if let Some(catalog) = catalog {
-                db.store_catalog(id, &catalog);
-            }
+            let id = db::write(move |db| {
+                let id = db.add_source(&source);
+                catalog.map_or(Ok(()), |catalog| db.store_catalog(id, &catalog)).map(|()| id)
+            })?;
             tv::Result::Ok(id)
         });
         cx.spawn_in(window, async move |this, cx| {

@@ -1,8 +1,10 @@
 //! The player's data, in one SQLite file: sources, their categories and items, the TV guide,
 //! favorites and watch history.
 
-use rusqlite::{Connection, OptionalExtension, Params, Row, params};
+use rusqlite::{Connection, OptionalExtension, Params, Row, TransactionBehavior, params};
 use std::path::PathBuf;
+use std::sync::LazyLock;
+use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SCHEMA: &str = "
@@ -284,12 +286,36 @@ pub struct Program {
 
 pub struct Db(Connection);
 
+/// A write for the writer thread to make.
+type Write = Box<dyn FnOnce(&mut Db) + Send>;
+
+/// The thread that makes the downloads' writes, one at a time on a connection of its own, so
+/// downloads that finish together never write at once.
+static WRITER: LazyLock<Sender<Write>> = LazyLock::new(|| {
+    let (sender, receiver) = mpsc::channel::<Write>();
+    std::thread::spawn(move || {
+        let mut db = Db::open();
+        for write in receiver {
+            write(&mut db);
+        }
+    });
+    sender
+});
+
+/// Makes a write on the writer thread, after the ones before it, and returns its result.
+/// Downloads call it from the background, once they have what to store.
+pub fn write<T: Send + 'static>(write: impl FnOnce(&mut Db) -> T + Send + 'static) -> T {
+    let (sender, receiver) = mpsc::channel();
+    WRITER.send(Box::new(move |db| sender.send(write(db)).unwrap())).unwrap();
+    receiver.recv().unwrap()
+}
+
 impl Db {
     /// Opens the database, making it on first use. Each thread that writes opens its own.
     pub fn open() -> Self {
         std::fs::create_dir_all(folder()).unwrap();
         let connection = Connection::open(folder().join("player.db")).unwrap();
-        // Downloads write from other threads, so wait for them instead of failing.
+        // The writer thread can hold the database a moment while it stores a list: wait for it.
         connection.busy_timeout(Duration::from_secs(10)).unwrap();
         connection.execute_batch(SCHEMA).unwrap();
         let applied: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
@@ -343,82 +369,83 @@ impl Db {
         self.0.execute("DELETE FROM sources WHERE id = ?1", [id]).unwrap();
     }
 
+    /// Starts a transaction that writes. It takes the write lock at once, so if the player's
+    /// window is writing, it waits for it instead of failing.
+    fn write(&mut self) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+        self.0.transaction_with_behavior(TransactionBehavior::Immediate)
+    }
+
     /// Replaces a source's categories and items with what it lists now. Items it still lists keep
     /// their rows. Episodes stay too: they're listed when their series is opened, not here.
-    pub fn store_catalog(&mut self, source_id: i64, catalog: &Catalog) {
-        let transaction = self.0.transaction().unwrap();
+    pub fn store_catalog(&mut self, source_id: i64, catalog: &Catalog) -> rusqlite::Result<()> {
+        let transaction = self.write()?;
         let generation: i64 = transaction
             .query_row("SELECT coalesce(max(generation), 0) + 1 FROM items WHERE source_id = ?1", [source_id], |row| {
                 row.get(0)
-            })
-            .unwrap();
-        transaction.execute("DELETE FROM categories WHERE source_id = ?1", [source_id]).unwrap();
+            })?;
+        transaction.execute("DELETE FROM categories WHERE source_id = ?1", [source_id])?;
         {
             let mut category = transaction
-                .prepare_cached("INSERT OR REPLACE INTO categories (source_id, kind, key, name) VALUES (?1, ?2, ?3, ?4)")
-                .unwrap();
+                .prepare_cached("INSERT OR REPLACE INTO categories (source_id, kind, key, name) VALUES (?1, ?2, ?3, ?4)")?;
             for c in &catalog.categories {
-                category.execute(params![source_id, c.kind.as_str(), c.key, c.name]).unwrap();
+                category.execute(params![source_id, c.kind.as_str(), c.key, c.name])?;
             }
-            let mut item = transaction.prepare_cached(UPSERT_ITEM).unwrap();
+            let mut item = transaction.prepare_cached(UPSERT_ITEM)?;
             for (position, i) in catalog.items.iter().enumerate() {
-                upsert(&mut item, source_id, i, None, position, generation);
+                upsert(&mut item, source_id, i, None, position, generation)?;
             }
         }
         transaction
             .execute(
                 "DELETE FROM items WHERE source_id = ?1 AND kind != 'episode' AND generation < ?2",
                 params![source_id, generation],
-            )
-            .unwrap();
+            )?;
         transaction
             .execute(
                 "UPDATE sources SET guide = ?2, updated = ?3 WHERE id = ?1",
                 params![source_id, catalog.guide.as_deref().unwrap_or(""), now()],
-            )
-            .unwrap();
-        transaction.commit().unwrap();
+            )?;
+        transaction.commit()
     }
 
     /// Stores a series' details, and its episodes in the order given.
-    pub fn store_series(&mut self, source_id: i64, series_id: i64, details: &Details, episodes: &[NewItem]) {
-        let transaction = self.0.transaction().unwrap();
+    pub fn store_series(&mut self, source_id: i64, series_id: i64, details: &Details, episodes: &[NewItem]) -> rusqlite::Result<()> {
+        let transaction = self.write()?;
         {
-            let mut item = transaction.prepare_cached(UPSERT_ITEM).unwrap();
+            let mut item = transaction.prepare_cached(UPSERT_ITEM)?;
             for (position, episode) in episodes.iter().enumerate() {
-                upsert(&mut item, source_id, episode, Some(series_id), position, 0);
+                upsert(&mut item, source_id, episode, Some(series_id), position, 0)?;
             }
         }
-        transaction.commit().unwrap();
-        self.store_details(series_id, details);
+        transaction.commit()?;
+        self.store_details(series_id, details)
     }
 
     /// Stores what an item's own page says about it, keeping what it leaves out.
-    pub fn store_details(&self, item_id: i64, details: &Details) {
+    pub fn store_details(&self, item_id: i64, details: &Details) -> rusqlite::Result<()> {
         self.0
             .execute(
                 "UPDATE items SET plot = coalesce(nullif(?2, ''), plot), year = coalesce(nullif(?3, ''), year),
                      genre = coalesce(nullif(?4, ''), genre), rating = coalesce(nullif(?5, ''), rating)
                  WHERE id = ?1",
                 params![item_id, details.plot, details.year, details.genre, details.rating],
-            )
-            .unwrap();
+            )?;
+        Ok(())
     }
 
     /// Replaces a source's TV guide.
-    pub fn store_guide(&mut self, source_id: i64, programs: &[Program]) {
-        let transaction = self.0.transaction().unwrap();
-        transaction.execute("DELETE FROM programs WHERE source_id = ?1", [source_id]).unwrap();
+    pub fn store_guide(&mut self, source_id: i64, programs: &[Program]) -> rusqlite::Result<()> {
+        let transaction = self.write()?;
+        transaction.execute("DELETE FROM programs WHERE source_id = ?1", [source_id])?;
         {
             let mut program = transaction
-                .prepare_cached("INSERT INTO programs (source_id, epg_id, start, stop, title) VALUES (?1, ?2, ?3, ?4, ?5)")
-                .unwrap();
+                .prepare_cached("INSERT INTO programs (source_id, epg_id, start, stop, title) VALUES (?1, ?2, ?3, ?4, ?5)")?;
             for p in programs {
-                program.execute(params![source_id, p.epg_id, p.start, p.stop, p.title]).unwrap();
+                program.execute(params![source_id, p.epg_id, p.start, p.stop, p.title])?;
             }
         }
-        transaction.execute("UPDATE sources SET guide_updated = ?2 WHERE id = ?1", params![source_id, now()]).unwrap();
-        transaction.commit().unwrap();
+        transaction.execute("UPDATE sources SET guide_updated = ?2 WHERE id = ?1", params![source_id, now()])?;
+        transaction.commit()
     }
 
     /// Adds a URL to the end of a playlist, titled by the URL until its stream reports a title.
@@ -430,7 +457,7 @@ impl Db {
             })
             .unwrap();
         let video = NewItem { key: url.into(), title: url.into(), url: url.into(), ..Default::default() };
-        upsert(&mut self.0.prepare_cached(UPSERT_ITEM).unwrap(), source_id, &video, None, position as usize, 0);
+        upsert(&mut self.0.prepare_cached(UPSERT_ITEM).unwrap(), source_id, &video, None, position as usize, 0).unwrap();
     }
 
     /// Gives a playlist video still titled by its URL the title its stream reported.
@@ -593,15 +620,14 @@ fn upsert(
     series_id: Option<i64>,
     position: usize,
     generation: i64,
-) {
+) -> rusqlite::Result<()> {
     let d = &item.details;
-    statement
-        .execute(params![
-            source_id, item.kind.as_str(), item.key, item.category, series_id, item.title, item.url,
-            item.epg_id, normalize(&item.title), position as i64, generation, item.logo,
-            d.plot, d.year, d.genre, d.rating, item.season
-        ])
-        .unwrap();
+    statement.execute(params![
+        source_id, item.kind.as_str(), item.key, item.category, series_id, item.title, item.url,
+        item.epg_id, normalize(&item.title), position as i64, generation, item.logo,
+        d.plot, d.year, d.genre, d.rating, item.season
+    ])?;
+    Ok(())
 }
 
 /// A `LIKE` pattern matching text that contains `query`, which went through `normalize`.

@@ -2,7 +2,7 @@
 //! box and list.
 
 use crate::db::{Item, Kind, SourceKind};
-use crate::{Player, Row, SIDEBAR, Status, View, dialog, source_icon, source_view, ui};
+use crate::{Player, Row, SIDEBAR, View, dialog, source_icon, source_view, ui};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::avatar::Avatar;
@@ -75,7 +75,7 @@ impl Player {
                     .ghost()
                     .icon(IconName::RefreshCw)
                     .tooltip(format!("Refresh · updated {}", ui::ago(source.updated).to_lowercase()))
-                    .loading(matches!(self.status, Some(Status::Loading(_))))
+                    .loading(!self.loading.is_empty())
                     .on_click(cx.listener(move |this, _, _, cx| this.refresh(id, cx)))
             }))
             .child(
@@ -312,30 +312,37 @@ impl Player {
             .on_click(cx.listener(|this, _, window, cx| this.back(window, cx)))
     }
 
-    /// What a download is doing, or why it failed.
-    fn status(&self, cx: &Context<Self>) -> Option<AnyElement> {
+    /// What the downloads are doing, and why the last one that failed failed.
+    fn status(&self, cx: &Context<Self>) -> Vec<AnyElement> {
         let theme = cx.theme();
-        self.status.as_ref().map(|status| match status {
-            Status::Loading(text) => h_flex()
+        let loading = self.loading.last().map(|text| {
+            let more = match self.loading.len() {
+                1 => String::new(),
+                count => format!(" (+{} more)", count - 1),
+            };
+            h_flex()
                 .mx_3()
                 .mb_2()
                 .gap_2()
                 .text_xs()
                 .text_color(theme.muted_foreground)
                 .child(Spinner::new().small())
-                .child(text.clone())
-                .into_any_element(),
-            Status::Failed(text) => div()
+                .child(format!("{text}{more}"))
+                .into_any_element()
+        });
+        let failed = self.failed.as_ref().map(|text| {
+            div()
                 .mx_3()
                 .mb_2()
                 .child(Alert::error("status", text.clone()).title("Couldn't load it").on_close(cx.listener(
                     |this, _, _, cx| {
-                        this.status = None;
+                        this.failed = None;
                         cx.notify();
                     },
                 )))
-                .into_any_element(),
-        })
+                .into_any_element()
+        });
+        loading.into_iter().chain(failed).collect()
     }
 
     /// A series' poster, year, genre, rating and plot, above its episodes.

@@ -65,11 +65,6 @@ impl Row {
     }
 }
 
-/// What a download is doing, or why it failed.
-enum Status {
-    Loading(String),
-    Failed(String),
-}
 
 struct Player {
     video: Video,
@@ -90,7 +85,9 @@ struct Player {
     saved: Instant,
     /// Whether the library is shown beside the video.
     sidebar: bool,
-    status: Option<Status>,
+    /// What the downloads running now are doing, and why the last one that failed failed.
+    loading: Vec<String>,
+    failed: Option<String>,
     /// The stream whose title was last looked at, so each is looked at once.
     titled: String,
     search: Entity<InputState>,
@@ -173,7 +170,8 @@ impl Player {
             resume: None,
             saved: Instant::now(),
             sidebar: true,
-            status: None,
+            loading: Vec::new(),
+            failed: None,
             titled: String::new(),
             search,
             seek,
@@ -279,15 +277,15 @@ impl Player {
         self.season = None;
         self.clear_search(window, cx);
         let status = format!("Loading {}…", item.title);
-        let job = move |db: &mut Db| {
-            match item.kind {
-                Kind::Series => {
-                    let (details, episodes) = tv::series(&source, &item.key)?;
-                    db.store_series(source.id, item.id, &details, &episodes);
-                }
-                _ => db.store_details(item.id, &tv::movie(&source, &item.key)?),
+        let job = move || match item.kind {
+            Kind::Series => {
+                let (details, episodes) = tv::series(&source, &item.key)?;
+                Ok(db::write(move |db| db.store_series(source.id, item.id, &details, &episodes))?)
             }
-            Ok(())
+            _ => {
+                let details = tv::movie(&source, &item.key)?;
+                Ok(db::write(move |db| db.store_details(item.id, &details))?)
+            }
         };
         self.run(status, job, |_, _| {}, cx);
     }
@@ -421,9 +419,9 @@ impl Player {
     fn refresh(&mut self, id: i64, cx: &mut Context<Self>) {
         let source = self.source(id).clone();
         let status = format!("Loading {}…", source.name);
-        let job = move |db: &mut Db| {
-            db.store_catalog(source.id, &tv::catalog(&source)?);
-            Ok(())
+        let job = move || {
+            let catalog = tv::catalog(&source)?;
+            Ok(db::write(move |db| db.store_catalog(source.id, &catalog))?)
         };
         self.run(status, job, move |this, cx| this.refresh_guide(id, cx), cx);
     }
@@ -435,9 +433,9 @@ impl Player {
             return;
         }
         let status = format!("Loading the TV guide of {}…", source.name);
-        let job = move |db: &mut Db| {
-            db.store_guide(source.id, &tv::guide(&source.guide)?);
-            Ok(())
+        let job = move || {
+            let guide = tv::guide(&source.guide)?;
+            Ok(db::write(move |db| db.store_guide(source.id, &guide))?)
         };
         self.run(status, job, |_, _| {}, cx);
     }
@@ -472,31 +470,27 @@ impl Player {
         self.reload(cx);
     }
 
-    /// Runs a download in the background, on a database connection of its own, showing
-    /// `status` meanwhile. Then it reloads the list and calls `then`, or shows why it failed.
+    /// Runs a download in the background, showing `status` while it runs. Downloads run side
+    /// by side; what they store goes through the database's writer thread. Then it reloads the
+    /// list and calls `then`, or shows why it failed.
     fn run(
         &mut self,
         status: String,
-        job: impl FnOnce(&mut Db) -> tv::Result<()> + Send + 'static,
+        job: impl FnOnce() -> tv::Result<()> + Send + 'static,
         then: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) {
-        self.status = Some(Status::Loading(status));
+        self.loading.push(status.clone());
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = cx.background_executor().spawn(async move { job(&mut Db::open()) }).await;
+            let result = cx.background_executor().spawn(async move { job() }).await;
             this.update(cx, |this, cx| {
+                this.loading.retain(|loading| *loading != status);
                 this.sources = load_sources(&this.db);
+                this.reload(cx);
                 match result {
-                    Ok(()) => {
-                        this.status = None;
-                        this.reload(cx);
-                        then(this, cx);
-                    }
-                    Err(error) => {
-                        this.status = Some(Status::Failed(error.to_string()));
-                        cx.notify();
-                    }
+                    Ok(()) => then(this, cx),
+                    Err(error) => this.failed = Some(error.to_string()),
                 }
             })
             .ok();
