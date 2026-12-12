@@ -15,7 +15,7 @@ PRAGMA foreign_keys = ON;
 -- Codes account. `guide` is the address of the source's TV guide, once its catalog names one.
 CREATE TABLE IF NOT EXISTS sources (
     id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
     kind TEXT NOT NULL,
     url TEXT NOT NULL,
     username TEXT NOT NULL,
@@ -89,6 +89,26 @@ const MIGRATIONS: &[&str] = &[
      ALTER TABLE sources ADD COLUMN guide_updated INTEGER NOT NULL DEFAULT 0;
      ALTER TABLE history ADD COLUMN position REAL NOT NULL DEFAULT 0;
      ALTER TABLE history ADD COLUMN duration REAL NOT NULL DEFAULT 0;",
+    // Sources' names needn't differ. SQLite drops a constraint only by copying the table, with
+    // foreign keys off so that dropping the old one keeps what refers to it.
+    "PRAGMA foreign_keys = OFF;
+     BEGIN;
+     CREATE TABLE new_sources (
+         id INTEGER PRIMARY KEY,
+         name TEXT NOT NULL,
+         kind TEXT NOT NULL,
+         url TEXT NOT NULL,
+         username TEXT NOT NULL,
+         password TEXT NOT NULL,
+         guide TEXT NOT NULL DEFAULT '',
+         updated INTEGER NOT NULL DEFAULT 0,
+         guide_updated INTEGER NOT NULL DEFAULT 0
+     );
+     INSERT INTO new_sources SELECT id, name, kind, url, username, password, guide, updated, guide_updated FROM sources;
+     DROP TABLE sources;
+     ALTER TABLE new_sources RENAME TO sources;
+     COMMIT;
+     PRAGMA foreign_keys = ON;",
 ];
 
 const UPSERT_ITEM: &str = "
@@ -345,17 +365,12 @@ impl Db {
         sources.unwrap().map(Result::unwrap).collect()
     }
 
-    /// Stores a new source, or updates the one with the same name, and returns its id. A stored
-    /// source, one with an id, gets its details replaced.
+    /// Stores a new source, one without an id, or replaces a stored one's details, and returns its id.
     pub fn save_source(&self, source: &Source) -> rusqlite::Result<i64> {
         let details = params![source.id, source.name, source.kind.as_str(), source.url, source.username, source.password];
         match source.id {
             0 => self.0.query_row(
-                "INSERT INTO sources (name, kind, url, username, password) VALUES (?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT (name) DO UPDATE SET
-                     kind = excluded.kind, url = excluded.url,
-                     username = excluded.username, password = excluded.password
-                 RETURNING id",
+                "INSERT INTO sources (name, kind, url, username, password) VALUES (?2, ?3, ?4, ?5, ?6) RETURNING id",
                 details,
                 |row| row.get(0),
             ),
