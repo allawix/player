@@ -19,6 +19,6 @@ pub fn open(window: &mut Window, cx: &mut App) -> Video {
         mpv: Arc::new(Mpv::new(&[("wid", &wid.to_string())])),
         view: Some(native),
         // GPUI sizes native views itself, from where their element is laid out.
-        resize: Box::new(|_, _, _, _| {}),
+        resize: Box::new(|_, _| {}),
     }
 }

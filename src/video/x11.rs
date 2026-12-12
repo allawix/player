@@ -30,9 +30,10 @@ pub fn open(parent: u32) -> Video {
     Video {
         mpv: Arc::new(Mpv::new(&[("wid", &child.to_string())])),
         view: None,
-        resize: Box::new(move |left, width, height, scale| {
+        resize: Box::new(move |[left, top, width, height], scale| {
             let size = ConfigureWindowAux::new()
                 .x((left * scale) as i32)
+                .y((top * scale) as i32)
                 .width((width * scale) as u32)
                 .height((height * scale) as u32);
             conn.configure_window(child, &size).unwrap();

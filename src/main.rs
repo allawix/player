@@ -7,8 +7,8 @@
 mod controls;
 mod db;
 mod dialog;
+mod library;
 mod mpv;
-mod sidebar;
 mod tv;
 mod ui;
 mod video;
@@ -20,7 +20,8 @@ use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::{
     App, Bounds, Context, Entity, FocusHandle, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, ScrollEvent,
-    Subscription, UniformListScrollHandle, Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, size,
+    Subscription, UniformListScrollHandle, Window, WindowBounds, WindowOptions, actions, div, point, prelude::*, px,
+    size,
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -29,15 +30,19 @@ use video::Video;
 actions!(
     player,
     [
-        TogglePause, SeekBack, SeekForward, VolumeUp, VolumeDown, ToggleMute, ToggleFullscreen, ExitFullscreen,
-        ToggleSidebar, Next, Previous, FocusSearch
+        TogglePause, SeekBack, SeekForward, VolumeUp, VolumeDown, ToggleMute, ToggleFullscreen, Back, ToggleList,
+        Next, Previous, FocusSearch
     ]
 );
 
 /// Height of the controls under the video, in logical pixels.
 const CONTROLS: f32 = 84.;
-/// Width of the library beside the video.
-const SIDEBAR: f32 = 380.;
+/// Width of the navigation column while browsing, and the height of the mini player at its
+/// bottom, in the video's shape.
+const NAV: f32 = 256.;
+const MINI: f32 = NAV * 9. / 16.;
+/// Width of the list beside the video while watching.
+const PANEL: f32 = 360.;
 /// The seek bar's steps: a thousandth of the video each.
 const SEEK_STEPS: f32 = 1000.;
 
@@ -51,27 +56,16 @@ enum View {
     Recent,
 }
 
-enum Row {
-    Category { key: String, name: String },
-    Item(Item),
-}
-
-impl Row {
-    fn item(&self) -> Option<&Item> {
-        match self {
-            Row::Item(item) => Some(item),
-            Row::Category { .. } => None,
-        }
-    }
-}
-
-
 struct Player {
     video: Video,
     db: Db,
     sources: Vec<Source>,
     view: View,
-    rows: Vec<Row>,
+    /// The source shown, or last shown before favorites or history.
+    home: i64,
+    /// The categories of the kind of item shown, as keys and names.
+    categories: Vec<(String, String)>,
+    rows: Vec<Item>,
     /// The open series' seasons, and the one shown, if not the first.
     seasons: Vec<i64>,
     season: Option<i64>,
@@ -83,8 +77,12 @@ struct Player {
     resume: Option<f64>,
     /// When the playing item's position was last saved.
     saved: Instant,
-    /// Whether the library is shown beside the video.
-    sidebar: bool,
+    /// Whether the video fills the window, rather than the library with the video small in it.
+    watching: bool,
+    /// Whether the list shows beside the video while watching.
+    list: bool,
+    /// How many posters fit on a line of the grid, at the window's width.
+    columns: usize,
     /// What the downloads running now are doing, and why the last one that failed failed.
     loading: Vec<String>,
     failed: Option<String>,
@@ -96,6 +94,7 @@ struct Player {
     /// Whether the seek bar is being dragged, so playback doesn't move it meanwhile.
     seeking: bool,
     scroll: UniformListScrollHandle,
+    categories_scroll: UniformListScrollHandle,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -106,7 +105,7 @@ impl Player {
         let db = Db::open();
         ui::apply_theme(&db.setting(dialog::THEME), window, cx);
         let sources = load_sources(&db);
-        let view = source_view(&sources[0]);
+        let (view, home) = (source_view(&sources[0]), sources[0].id);
 
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         let seek = cx.new(|_| SliderState::new().min(0.).max(SEEK_STEPS));
@@ -161,7 +160,9 @@ impl Player {
             video,
             db,
             sources,
+            home,
             view,
+            categories: Vec::new(),
             rows: Vec::new(),
             seasons: Vec::new(),
             season: None,
@@ -169,7 +170,9 @@ impl Player {
             path: String::new(),
             resume: None,
             saved: Instant::now(),
-            sidebar: true,
+            watching: false,
+            list: true,
+            columns: 1,
             loading: Vec::new(),
             failed: None,
             titled: String::new(),
@@ -178,6 +181,7 @@ impl Player {
             volume,
             seeking: false,
             scroll: UniformListScrollHandle::new(),
+            categories_scroll: UniformListScrollHandle::new(),
             focus,
             _subscriptions: subscriptions,
         };
@@ -206,25 +210,26 @@ impl Player {
         {
             *item = fresh;
         }
-        let rows = |items: Vec<Item>| -> Vec<Row> { items.into_iter().map(Row::Item).collect() };
+        self.categories = match &self.view {
+            View::Source { id, kind, .. } => {
+                self.home = *id;
+                self.db.categories(*id, *kind)
+            }
+            View::Favorites | View::Recent => Vec::new(),
+        };
         self.rows = match &self.view {
-            View::Favorites => rows(self.db.favorites(&query)),
-            View::Recent => rows(self.db.recent(&query)),
+            View::Favorites => self.db.favorites(&query),
+            View::Recent => self.db.recent(&query),
             // A movie's page has no list.
             View::Source { open: Some(item), .. } if item.kind == Kind::Movie => Vec::new(),
             View::Source { id, open: Some(series), .. } => {
                 self.seasons = self.db.seasons(series.id);
                 let season = self.season.or(self.seasons.first().copied()).unwrap_or_default();
-                rows(self.db.items(*id, Kind::Episode, None, Some((series.id, season)), &query))
-            }
-            // A TV source opens on its categories, unless something is searched for.
-            View::Source { id, kind, category: None, .. } if kind.has_categories() && query.is_empty() => {
-                let categories = self.db.categories(*id, *kind);
-                categories.into_iter().map(|(key, name)| Row::Category { key, name }).collect()
+                self.db.items(*id, Kind::Episode, None, Some((series.id, season)), &query)
             }
             View::Source { id, kind, category, .. } => {
                 let category = category.as_ref().map(|(key, _)| key.as_str());
-                rows(self.db.items(*id, *kind, category, None, &query))
+                self.db.items(*id, *kind, category, None, &query)
             }
         };
         cx.notify();
@@ -242,26 +247,23 @@ impl Player {
     }
 
     fn open_kind(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
-        if let View::Source { id, .. } = self.view {
-            self.show(View::Source { id, kind, category: None, open: None }, window, cx);
-        }
+        self.show(View::Source { id: self.home, kind, category: None, open: None }, window, cx);
     }
 
-    /// Opens a category, a series or a movie, or plays an item: whatever the row is.
+    /// Shows a category of the kind shown, or all of them for `None`.
+    fn show_category(&mut self, opened: Option<(String, String)>, window: &mut Window, cx: &mut Context<Self>) {
+        if let View::Source { category, open, .. } = &mut self.view {
+            (*category, *open) = (opened, None);
+        }
+        self.clear_search(window, cx);
+    }
+
+    /// Opens a series or a movie, or plays an item: whatever the row is.
     fn activate(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
-        match &self.rows[row] {
-            Row::Category { key, name } => {
-                let opened = Some((key.clone(), name.clone()));
-                if let View::Source { category, .. } = &mut self.view {
-                    *category = opened;
-                }
-                self.clear_search(window, cx);
-            }
-            Row::Item(item) if matches!(item.kind, Kind::Series | Kind::Movie) => {
-                let item = item.clone();
-                self.open(item, window, cx);
-            }
-            Row::Item(_) => self.play(row, cx),
+        let item = self.rows[row].clone();
+        match item.kind {
+            Kind::Series | Kind::Movie => self.open(item, window, cx),
+            Kind::Live | Kind::Video | Kind::Episode => self.play(row, cx),
         }
     }
 
@@ -295,14 +297,19 @@ impl Player {
         self.reload(cx);
     }
 
-    /// Goes up from a series or movie to its category, or from a category to the categories.
+    /// Goes back: out of fullscreen, from the video to the library, or from a series or movie
+    /// to the list it was opened from.
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let View::Source { category, open, .. } = &mut self.view
-            && open.take().is_none()
-        {
-            *category = None;
+        match (window.is_fullscreen(), self.watching, &mut self.view) {
+            (true, _, _) => window.toggle_fullscreen(),
+            (false, true, _) => self.watching = false,
+            (false, false, View::Source { open, .. }) if open.is_some() => {
+                *open = None;
+                self.clear_search(window, cx);
+            }
+            (false, false, _) => {}
         }
-        self.clear_search(window, cx);
+        cx.notify();
     }
 
     /// Plays the open movie.
@@ -315,17 +322,15 @@ impl Player {
     /// Plays the item in a row. Episodes and playlist videos queue the ones after them, so they
     /// play on in order.
     fn play(&mut self, row: usize, cx: &mut Context<Self>) {
-        let Some(item) = self.rows[row].item().cloned() else {
-            return;
-        };
+        let item = self.rows[row].clone();
         let next = match item.kind {
-            Kind::Episode | Kind::Video => self.rows[row + 1..].iter().filter_map(Row::item).cloned().collect(),
-            Kind::Live | Kind::Movie | Kind::Series => Vec::new(),
+            Kind::Episode | Kind::Video => &self.rows[row + 1..],
+            Kind::Live | Kind::Movie | Kind::Series => &[],
         };
-        self.start(item, &next, cx);
+        self.start(item, &next.to_vec(), cx);
     }
 
-    /// Plays an item, with others queued after it.
+    /// Plays an item, with others queued after it, and shows the video.
     fn start(&mut self, item: Item, next: &[Item], cx: &mut Context<Self>) {
         // Xtream channels play as MPEG-TS, or as HLS when chosen in the settings.
         let hls = item.kind == Kind::Live
@@ -344,6 +349,7 @@ impl Player {
         mpv.command(&["show-text", &item.title, "2500"]);
         self.db.watched(item.id);
         self.playing = Some(item);
+        self.watching = true;
         cx.notify();
     }
 
@@ -351,7 +357,7 @@ impl Player {
     /// or else the next or previous video in mpv's queue.
     fn zap(&mut self, step: isize, cx: &mut Context<Self>) {
         let playing = self.playing.as_ref().map(|item| item.id);
-        let index = self.rows.iter().position(|row| row.item().is_some_and(|item| Some(item.id) == playing));
+        let index = self.rows.iter().position(|item| Some(item.id) == playing);
         let target = index.and_then(|index| index.checked_add_signed(step)).filter(|&index| index < self.rows.len());
         match target {
             Some(index) => self.play(index, cx),
@@ -377,8 +383,13 @@ impl Player {
         self.video.mpv.command(&["show-text", text, "1000"]);
     }
 
-    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
-        self.sidebar = !self.sidebar;
+    fn toggle_list(&mut self, cx: &mut Context<Self>) {
+        self.list = !self.list;
+        cx.notify();
+    }
+
+    fn watch(&mut self, watching: bool, cx: &mut Context<Self>) {
+        self.watching = watching;
         cx.notify();
     }
 
@@ -454,7 +465,7 @@ impl Player {
     fn remove_source(&mut self, id: i64, cx: &mut Context<Self>) {
         self.db.remove_source(id);
         self.sources = load_sources(&self.db);
-        if matches!(self.view, View::Source { id: shown, .. } if shown == id) {
+        if self.home == id {
             self.view = source_view(&self.sources[0]);
         }
         self.reload(cx);
@@ -555,24 +566,35 @@ impl Render for Player {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Fullscreen is the video alone: mpv shows the time on it when the pointer moves.
         let fullscreen = window.is_fullscreen();
-        let sidebar = self.sidebar && !fullscreen;
+        let watching = self.watching || fullscreen;
+        let list = self.list && watching && !fullscreen;
         let viewport = window.viewport_size();
-        // The library is on the left, so the video starts right of it.
-        let left = px(if sidebar { SIDEBAR } else { 0. });
-        let height = viewport.height - px(if fullscreen { 0. } else { CONTROLS });
-        self.video.resize(left, size(viewport.width - left, height), window.scale_factor());
+        let controls = px(if fullscreen { 0. } else { CONTROLS });
+        // The video's native surface goes where its element is laid out below: the main area
+        // while watching, the mini player while browsing, or nowhere much while nothing plays.
+        let area = match (watching, self.playing.is_some()) {
+            (true, _) => {
+                let left = px(if list { PANEL } else { 0. });
+                Bounds::new(point(left, px(0.)), size(viewport.width - left, viewport.height - controls))
+            }
+            (false, true) => Bounds::new(point(px(0.), viewport.height - controls - px(MINI)), size(px(NAV), px(MINI))),
+            (false, false) => Bounds::new(point(px(0.), px(0.)), size(px(1.), px(1.))),
+        };
+        self.video.resize(area, window.scale_factor());
+        // Posters as wide as the grid's cells fit on each line of the main area.
+        self.columns = library::columns(viewport.width - px(NAV));
 
-        // The video's native surface lets the pointer through to this element, under it.
+        // The surface lets the pointer through to this element, under it.
         let video = div()
-            .flex_1()
-            .h_full()
             .children(self.video.view.clone())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus, cx);
-                    if event.click_count == 2 {
-                        window.toggle_fullscreen();
+                    match (this.watching, event.click_count) {
+                        (false, _) => this.watch(true, cx),
+                        (true, 2) => window.toggle_fullscreen(),
+                        (true, _) => {}
                     }
                 }),
             )
@@ -584,6 +606,15 @@ impl Render for Player {
                     cx.listener(|this, _: &MouseMoveEvent, _, _| this.video.mpv.command(&["show-progress"])),
                 )
             });
+        let body = match watching {
+            true => div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .when(list, |body| body.child(self.panel(cx)))
+                .child(video.flex_1().h_full()),
+            false => div().flex_1().min_h_0().flex().child(self.nav(video, cx)).child(self.browse(cx)),
+        };
 
         div()
             .key_context("Player")
@@ -594,28 +625,27 @@ impl Render for Player {
             .on_action(cx.listener(|this, _: &VolumeUp, _, _| this.change_volume(5.)))
             .on_action(cx.listener(|this, _: &VolumeDown, _, _| this.change_volume(-5.)))
             .on_action(cx.listener(|this, _: &ToggleMute, _, _| this.toggle_mute()))
-            .on_action(cx.listener(|_, _: &ToggleFullscreen, window, _| window.toggle_fullscreen()))
-            .on_action(cx.listener(|_, _: &ExitFullscreen, window, _| {
-                if window.is_fullscreen() {
-                    window.toggle_fullscreen();
-                }
+            .on_action(cx.listener(|this, _: &ToggleFullscreen, window, cx| {
+                this.watch(true, cx);
+                window.toggle_fullscreen();
             }))
-            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
+            .on_action(cx.listener(|this, _: &Back, window, cx| this.back(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleList, _, cx| this.toggle_list(cx)))
             .on_action(cx.listener(|this, _: &Next, _, cx| this.zap(1, cx)))
             .on_action(cx.listener(|this, _: &Previous, _, cx| this.zap(-1, cx)))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
-                this.sidebar = true;
+                this.list = true;
                 this.search.update(cx, |search, cx| search.focus(window, cx));
                 cx.notify();
             }))
-            // Escape in the search box, once it has nothing left to close, goes back to the video.
+            // Escape in the search box, once it has nothing left to close, goes back to the player.
             .on_action(cx.listener(|this, _: &Escape, window, cx| window.focus(&this.focus, cx)))
             .size_full()
             .flex()
             .flex_col()
-            .bg(gpui_kit::black())
+            .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(div().flex_1().min_h_0().flex().when(sidebar, |row| row.child(self.sidebar(cx))).child(video))
+            .child(body)
             .when(!fullscreen, |player| player.child(self.controls(cx)))
     }
 }
@@ -659,8 +689,8 @@ fn main() {
             KeyBinding::new("down", VolumeDown, player),
             KeyBinding::new("m", ToggleMute, player),
             KeyBinding::new("f", ToggleFullscreen, player),
-            KeyBinding::new("escape", ExitFullscreen, player),
-            KeyBinding::new("l", ToggleSidebar, player),
+            KeyBinding::new("escape", Back, player),
+            KeyBinding::new("l", ToggleList, player),
             KeyBinding::new("n", Next, player),
             KeyBinding::new("p", Previous, player),
             KeyBinding::new("/", FocusSearch, player),
@@ -680,7 +710,7 @@ fn main() {
         })
         .detach();
 
-        let bounds = Bounds::centered(None, size(px(960. + SIDEBAR), px(540. + CONTROLS)), cx);
+        let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
         let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() };
         gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Player::new(window, cx))).detach();
         cx.activate(true);

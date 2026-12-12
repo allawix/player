@@ -2,7 +2,7 @@
 
 use crate::db::Kind;
 use crate::ui::clock;
-use crate::{Next, Player, Previous, ToggleFullscreen, ToggleMute, TogglePause, ToggleSidebar};
+use crate::{Back, Next, Player, Previous, ToggleFullscreen, ToggleList, ToggleMute, TogglePause};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants};
 use gpui_kit::component::clipboard::Clipboard;
@@ -128,13 +128,34 @@ impl Player {
                     .child(Slider::new(&self.volume).w_24().flex_none().mr_2())
                     .child(
                         button("fullscreen", IconName::Maximize, "Fullscreen", &ToggleFullscreen, Placement::Left)
-                            .on_click(|_, window, _| window.toggle_fullscreen()),
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.watch(true, cx);
+                                window.toggle_fullscreen();
+                            })),
                     )
-                    .child(
-                        button("library", IconName::PanelRight, "Library", &ToggleSidebar, Placement::Left)
-                            .selected(self.sidebar)
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
-                    ),
+                    // While watching: the list beside the video, and the way back to the library.
+                    // While browsing: the way to the video.
+                    .when(self.watching, |bar| {
+                        bar.child(
+                            button("list", IconName::PanelLeft, "List", &ToggleList, Placement::Left)
+                                .selected(self.list)
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_list(cx))),
+                        )
+                        .child(
+                            button("library", IconName::LayoutGrid, "Library", &Back, Placement::Left)
+                                .on_click(cx.listener(|this, _, _, cx| this.watch(false, cx))),
+                        )
+                    })
+                    .when(!self.watching, |bar| {
+                        bar.child(
+                            Button::new("watch")
+                                .ghost()
+                                .icon(IconName::MonitorPlay)
+                                .tooltip("Video")
+                                .tooltip_placement(Placement::Left)
+                                .on_click(cx.listener(|this, _, _, cx| this.watch(true, cx))),
+                        )
+                    }),
             )
     }
 }

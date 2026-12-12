@@ -11,7 +11,7 @@ use std::borrow::Cow;
 
 // Lucide icons the player uses beyond the ones GPUI Kit's components bring. Only these are
 // embedded, not the whole catalog.
-icon_assets!(Extra, [SkipBack, SkipForward, Volume2, VolumeX, Trash, Tv, ListVideo, Clock, Captions]);
+icon_assets!(Extra, [SkipBack, SkipForward, Volume2, VolumeX, Trash, Tv, ListVideo, Clock, Captions, LayoutGrid, MonitorPlay, Film, Clapperboard]);
 
 /// The icons: the player's extras, then GPUI Kit's own.
 pub struct Icons;

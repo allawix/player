@@ -60,9 +60,9 @@ pub fn open(display: *mut c_void, parent: *mut c_void) -> Video {
     Video {
         mpv,
         view: None,
-        resize: Box::new(move |left, width, height, scale| {
+        resize: Box::new(move |[left, top, width, height], scale| {
             // GPUI's surface takes the new position with its next frame.
-            subsurface.set_position(left as i32, 0);
+            subsurface.set_position(left as i32, top as i32);
             // The buffer has the area's physical size, and the compositor shows it at its logical size.
             viewport.set_destination(width as i32, height as i32);
             conn.flush().unwrap();

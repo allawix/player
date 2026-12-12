@@ -10,7 +10,7 @@ mod windows;
 mod x11;
 
 use crate::mpv::Mpv;
-use gpui_kit::{App, NativeView, Pixels, Size, Window};
+use gpui_kit::{App, Bounds, NativeView, Pixels, Window};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawWindowHandle};
 use std::sync::Arc;
 
@@ -18,14 +18,15 @@ pub struct Video {
     pub mpv: Arc<Mpv>,
     /// The element showing the video where GPUI lays out native views itself (macOS).
     pub view: Option<NativeView>,
-    /// Places the surface over the video area: its left edge, width and height in logical
-    /// pixels, then the scale. The area always starts at the window's top.
-    resize: Box<dyn FnMut(f32, f32, f32, f32)>,
+    /// Places the surface over the video area: its left and top edges, width and height in
+    /// logical pixels, then the scale.
+    resize: Box<dyn FnMut([f32; 4], f32)>,
 }
 
 impl Video {
-    pub fn resize(&mut self, left: Pixels, area: Size<Pixels>, scale: f32) {
-        (self.resize)(left.into(), area.width.into(), area.height.into(), scale);
+    pub fn resize(&mut self, area: Bounds<Pixels>, scale: f32) {
+        let (origin, size) = (area.origin, area.size);
+        (self.resize)([origin.x.into(), origin.y.into(), size.width.into(), size.height.into()], scale);
     }
 }
 

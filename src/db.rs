@@ -185,11 +185,6 @@ impl Kind {
             Self::Episode => "Episodes",
         }
     }
-
-    /// Whether a source lists items of this kind in categories.
-    pub fn has_categories(self) -> bool {
-        matches!(self, Self::Live | Self::Movie | Self::Series)
-    }
 }
 
 #[derive(Clone)]
@@ -576,6 +571,22 @@ impl Db {
                 params![item_id, now()],
             )
             .unwrap();
+    }
+
+    /// What's on a channel now and next, from its source's TV guide: the programs that haven't
+    /// ended, up to two.
+    pub fn now_next(&self, source_id: i64, epg_id: &str) -> Vec<Program> {
+        let mut statement = self
+            .0
+            .prepare_cached(
+                "SELECT epg_id, start, stop, title FROM programs
+                 WHERE source_id = ?1 AND epg_id = ?2 AND stop > ?3 ORDER BY start LIMIT 2",
+            )
+            .unwrap();
+        let programs = statement.query_map(params![source_id, epg_id, now()], |row| {
+            Ok(Program { epg_id: row.get(0)?, start: row.get(1)?, stop: row.get(2)?, title: row.get(3)? })
+        });
+        programs.unwrap().map(Result::unwrap).collect()
     }
 
     /// The title of what's on a channel now, from its source's TV guide.
