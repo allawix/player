@@ -1,15 +1,18 @@
 //! The bar under the video: the seek bar, what's playing, and the playback buttons.
 
 use crate::db::Kind;
+use crate::mpv::Mpv;
 use crate::ui::clock;
 use crate::{Back, Next, Player, Previous, ToggleFullscreen, ToggleList, ToggleMute, TogglePause};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants};
 use gpui_kit::component::clipboard::Clipboard;
+use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::slider::Slider;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme, Placement, Selectable, Sizable, h_flex, v_flex};
-use gpui_kit::{Action, Context, Div, FontWeight, div, prelude::*};
+use gpui_kit::{Action, Anchor, Context, Div, FontWeight, Window, div, prelude::*, px};
+use std::sync::Arc;
 
 impl Player {
     pub(crate) fn controls(&self, cx: &Context<Self>) -> Div {
@@ -113,7 +116,7 @@ impl Player {
                             .icon(IconName::Captions)
                             .tooltip("Audio and subtitles")
                             .tooltip_placement(Placement::Left)
-                            .on_click(cx.listener(|this, _, window, cx| crate::dialog::tracks(this.video.mpv.clone(), window, cx))),
+                            .dropdown_menu_with_anchor(Anchor::BottomRight, tracks_menu(self.video.mpv.clone())),
                     )
                     .child(
                         button(
@@ -141,4 +144,41 @@ impl Player {
                     ),
             )
     }
+}
+
+/// The menu of the playing video's audio tracks and subtitles, with the ones playing ticked.
+/// It's built as it opens, from the tracks of what plays then.
+fn tracks_menu(mpv: Arc<Mpv>) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |menu, _, _| {
+        let pick = |menu: PopupMenu, property: &'static str, (id, label, playing): (String, String, bool)| {
+            let mpv = mpv.clone();
+            menu.item(
+                PopupMenuItem::new(label).checked(playing).on_click(move |_, _, _| mpv.command(&["set", property, &id])),
+            )
+        };
+        let menu = menu.min_w(px(240.)).max_h(px(480.)).scrollable(true).label("Audio");
+        let menu = tracks(&mpv, "audio").into_iter().fold(menu, |menu, track| pick(menu, "aid", track));
+        let subtitles = tracks(&mpv, "sub");
+        let off = !subtitles.iter().any(|(_, _, playing)| *playing);
+        let menu = pick(menu.separator().label("Subtitles"), "sid", ("no".into(), "Off".into(), off));
+        subtitles.into_iter().fold(menu, |menu, track| pick(menu, "sid", track))
+    }
+}
+
+/// The tracks of one type, "audio" or "sub": each one's mpv id and label, and whether it plays.
+fn tracks(mpv: &Mpv, kind: &str) -> Vec<(String, String, bool)> {
+    let count = mpv.number("track-list/count") as usize;
+    (0..count)
+        .filter(|n| mpv.text(&format!("track-list/{n}/type")) == kind)
+        .map(|n| {
+            let field = |name: &str| mpv.text(&format!("track-list/{n}/{name}"));
+            let id = field("id");
+            let named: Vec<_> = [field("title"), field("lang")].into_iter().filter(|part| !part.is_empty()).collect();
+            let label = match named.is_empty() {
+                true => format!("Track {id}"),
+                false => named.join(" · "),
+            };
+            (id, label, mpv.flag(&format!("track-list/{n}/selected")))
+        })
+        .collect()
 }

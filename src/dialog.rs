@@ -1,13 +1,11 @@
-//! Dialogs: adding a playlist, confirming a removal, settings, audio and subtitles, and a
-//! playlist's info, as GPUI Kit dialogs over the player. The video hides while one is open,
-//! since its native surface would cover it.
+//! Dialogs: adding a playlist, confirming a removal, settings, and a playlist's info, as GPUI
+//! Kit dialogs over the player. The video hides while one is open, since its native surface
+//! would cover it.
 
 use crate::db::{self, Db, Source, SourceKind};
-use crate::mpv::Mpv;
 use crate::{Player, tv, ui};
 use gpui_kit::component::description_list::DescriptionList;
 use gpui_kit::component::spinner::Spinner;
-use std::sync::Arc;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::form::{Field, Form};
@@ -324,67 +322,6 @@ impl Render for Settings {
                 )
                 .child(format),
         )
-    }
-}
-
-pub fn tracks(mpv: Arc<Mpv>, window: &mut Window, cx: &mut App) {
-    let tracks = cx.new(|_| Tracks { mpv });
-    show("Audio and subtitles", tracks, window, cx);
-}
-
-/// The playing video's audio tracks and subtitles, to pick from. A pick applies at once.
-struct Tracks {
-    mpv: Arc<Mpv>,
-}
-
-impl Tracks {
-    /// The tracks of one type, "audio" or "sub", as mpv's ids and labels, and which is selected.
-    fn list(&self, kind: &str) -> (Vec<String>, Vec<String>, Option<usize>) {
-        let mpv = &self.mpv;
-        let count = mpv.number("track-list/count") as usize;
-        let tracks = (0..count).filter(|n| mpv.text(&format!("track-list/{n}/type")) == kind);
-        let (mut ids, mut labels, mut selected) = (Vec::new(), Vec::new(), None);
-        for n in tracks {
-            let field = |name: &str| mpv.text(&format!("track-list/{n}/{name}"));
-            let id = field("id");
-            let named = [field("title"), field("lang")].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>();
-            labels.push(match named.is_empty() {
-                true => format!("Track {id}"),
-                false => named.join(" · "),
-            });
-            if mpv.flag(&format!("track-list/{n}/selected")) {
-                selected = Some(ids.len());
-            }
-            ids.push(id);
-        }
-        (ids, labels, selected)
-    }
-}
-
-impl Render for Tracks {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (audio_ids, audio, audio_selected) = self.list("audio");
-        let (mut subtitle_ids, mut subtitles, subtitle_selected) = self.list("sub");
-        // Subtitles can be turned off: that's the first choice.
-        subtitle_ids.insert(0, "no".into());
-        subtitles.insert(0, "Off".into());
-        let audio = RadioGroup::vertical("audio")
-            .children(audio)
-            .selected_index(audio_selected)
-            .on_change(cx.listener(move |this, index: &usize, _, cx| {
-                this.mpv.command(&["set", "aid", &audio_ids[*index]]);
-                cx.notify();
-            }));
-        let subtitles = RadioGroup::vertical("subtitles")
-            .children(subtitles)
-            .selected_index(Some(subtitle_selected.map_or(0, |index| index + 1)))
-            .on_change(cx.listener(move |this, index: &usize, _, cx| {
-                this.mpv.command(&["set", "sid", &subtitle_ids[*index]]);
-                cx.notify();
-            }));
-        Form::new()
-            .child(Field::new().label("Audio").child(audio))
-            .child(Field::new().label("Subtitles").child(subtitles))
     }
 }
 
