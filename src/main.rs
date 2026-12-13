@@ -366,6 +366,10 @@ impl Player {
             _ => item.url.clone(),
         };
         let mpv = &self.video.mpv;
+        // The tracks chosen for it last time, or mpv's own choice.
+        let [aid, sid] = self.db.tracks(item.id);
+        mpv.command(&["set", "aid", &aid]);
+        mpv.command(&["set", "sid", &sid]);
         mpv.command(&["loadfile", &url, "replace"]);
         for next in next {
             mpv.command(&["loadfile", &next.url, "append"]);
@@ -444,6 +448,14 @@ impl Player {
     fn toggle_list(&mut self, cx: &mut Context<Self>) {
         self.list = !self.list;
         cx.notify();
+    }
+
+    /// Plays a track, `property` being "aid" or "sid", and keeps the choice for what plays.
+    fn pick_track(&mut self, property: &str, track: &str) {
+        self.video.mpv.command(&["set", property, track]);
+        if let Some(item) = &self.playing {
+            self.db.set_track(item.id, property, track);
+        }
     }
 
     /// Adds the URL typed in the box to the playlist on screen. Elsewhere, Enter does nothing.

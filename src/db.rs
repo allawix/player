@@ -109,6 +109,9 @@ const MIGRATIONS: &[&str] = &[
      ALTER TABLE new_sources RENAME TO sources;
      COMMIT;
      PRAGMA foreign_keys = ON;",
+    // The audio and subtitle track chosen for each item, as mpv's `aid` and `sid`.
+    "ALTER TABLE items ADD COLUMN aid TEXT NOT NULL DEFAULT 'auto';
+     ALTER TABLE items ADD COLUMN sid TEXT NOT NULL DEFAULT 'auto';",
 ];
 
 const UPSERT_ITEM: &str = "
@@ -499,6 +502,19 @@ impl Db {
                 params![url, title, normalize(title)],
             )
             .unwrap();
+    }
+
+    /// The audio and subtitle track chosen for an item, as mpv's `aid` and `sid`: "auto", the
+    /// default, lets mpv choose.
+    pub fn tracks(&self, item_id: i64) -> [String; 2] {
+        self.0
+            .query_row("SELECT aid, sid FROM items WHERE id = ?1", [item_id], |row| Ok([row.get(0)?, row.get(1)?]))
+            .unwrap()
+    }
+
+    /// Keeps the track chosen for an item: `property` is "aid" or "sid", `track` mpv's value for it.
+    pub fn set_track(&self, item_id: i64, property: &str, track: &str) {
+        self.0.execute(&format!("UPDATE items SET {property} = ?2 WHERE id = ?1"), params![item_id, track]).unwrap();
     }
 
     pub fn remove_item(&self, id: i64) {

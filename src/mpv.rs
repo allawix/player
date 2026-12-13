@@ -17,7 +17,14 @@ impl Mpv {
 
         let mpv = Self(unsafe { mpv_create() });
         // mpv only draws: clicks and keys over the video pass through to the player's window.
-        let defaults = [("hwdec", "auto-safe"), ("keep-open", "yes"), ("input-cursor", "no"), ("input-vo-keyboard", "no")];
+        // Closed captions carried inside the video are listed as a subtitle track.
+        let defaults = [
+            ("hwdec", "auto-safe"),
+            ("keep-open", "yes"),
+            ("input-cursor", "no"),
+            ("input-vo-keyboard", "no"),
+            ("sub-create-cc-track", "yes"),
+        ];
         for (name, value) in defaults.iter().chain(options) {
             let (name, value) = (CString::new(*name).unwrap(), CString::new(*value).unwrap());
             unsafe { mpv_set_option_string(mpv.0, name.as_ptr(), value.as_ptr()) };

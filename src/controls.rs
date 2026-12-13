@@ -11,7 +11,7 @@ use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::slider::Slider;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme, Selectable, Sizable, h_flex, v_flex};
-use gpui_kit::{Action, Anchor, Context, Div, Entity, FontWeight, PathPromptOptions, Window, div, prelude::*, px};
+use gpui_kit::{Action, Anchor, Context, Div, Entity, FontWeight, PathPromptOptions, WeakEntity, Window, div, prelude::*, px};
 use std::sync::Arc;
 
 impl Player {
@@ -119,7 +119,7 @@ impl Player {
                             .ghost()
                             .icon(IconName::Captions)
                             .tooltip("Audio and subtitles")
-                            .dropdown_menu_with_anchor(Anchor::BottomRight, tracks_menu(self.video.mpv.clone(), files)),
+                            .dropdown_menu_with_anchor(Anchor::BottomRight, tracks_menu(cx.weak_entity(), self.video.mpv.clone(), files)),
                     )
                     .child(
                         button(
@@ -147,14 +147,18 @@ impl Player {
 
 /// The menu of the playing video's audio tracks and subtitles, with the ones playing ticked,
 /// and, with `files`, a way to add either from a file. It's built as it opens, from the tracks
-/// of what plays then.
-fn tracks_menu(mpv: Arc<Mpv>, files: bool) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+/// of what plays then. A track picked is kept for what plays, to play it again next time.
+fn tracks_menu(
+    player: WeakEntity<Player>,
+    mpv: Arc<Mpv>,
+    files: bool,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     move |menu, _, _| {
         let pick = |menu: PopupMenu, property: &'static str, (id, label, playing): (String, String, bool)| {
-            let mpv = mpv.clone();
-            menu.item(
-                PopupMenuItem::new(label).checked(playing).on_click(move |_, _, _| mpv.command(&["set", property, &id])),
-            )
+            let player = player.clone();
+            menu.item(PopupMenuItem::new(label).checked(playing).on_click(move |_, _, cx| {
+                player.update(cx, |this, _| this.pick_track(property, &id)).ok();
+            }))
         };
         let menu = menu.min_w(px(240.)).max_h(px(480.)).scrollable(true).label("Audio");
         let menu = tracks(&mpv, "audio").into_iter().fold(menu, |menu, track| pick(menu, "aid", track));
