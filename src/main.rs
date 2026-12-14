@@ -167,7 +167,7 @@ impl Player {
             }
         })
         .detach();
-        // Every hour, download again the lists and TV guides that are out of date.
+        // Every hour, download again the shown playlist's list or TV guide if it's out of date.
         cx.spawn(async move |this, cx| {
             while this.update(cx, |this, cx| this.refresh_stale(cx)).is_ok() {
                 cx.background_executor().timer(Duration::from_secs(60 * 60)).await;
@@ -239,14 +239,16 @@ impl Player {
         {
             *item = fresh;
         }
+        // Another playlist shown: it's kept for the next start, and brought up to date.
+        if let View::Source { id, .. } = self.view
+            && id != self.home
+        {
+            self.home = id;
+            self.db.set_setting(PLAYLIST, &id.to_string());
+            self.refresh_stale(cx);
+        }
         self.categories = match &self.view {
-            View::Source { id, kind, .. } => {
-                if self.home != *id {
-                    self.home = *id;
-                    self.db.set_setting(PLAYLIST, &id.to_string());
-                }
-                self.db.categories(*id, *kind)
-            }
+            View::Source { id, kind, .. } => self.db.categories(*id, *kind),
             View::Favorites | View::Recent => Vec::new(),
         };
         self.rows = match &self.view {
@@ -500,17 +502,18 @@ impl Player {
         self.refresh_guide(id, cx);
     }
 
-    /// Downloads again each TV source's list that's a day old, and each TV guide that's half a
-    /// day old, such as after the player was closed for a while.
+    /// Downloads again the shown playlist's list if it's a day old, or else its TV guide if
+    /// that's half a day old, such as after the player was closed for a while.
     fn refresh_stale(&mut self, cx: &mut Context<Self>) {
-        let now = db::now();
-        let sources: Vec<Source> = self.sources.iter().filter(|source| source.kind != SourceKind::Playlist).cloned().collect();
-        for source in sources {
-            match (now - source.updated > 24 * 60 * 60, now - source.guide_updated > 12 * 60 * 60) {
-                (true, _) => self.refresh(source.id, cx),
-                (false, true) => self.refresh_guide(source.id, cx),
-                (false, false) => {}
-            }
+        let shown = self.sources.iter().find(|source| source.id == self.home);
+        let Some(source) = shown.filter(|source| source.kind != SourceKind::Playlist) else {
+            return;
+        };
+        let (id, now) = (source.id, db::now());
+        match (now - source.updated > 24 * 60 * 60, now - source.guide_updated > 12 * 60 * 60) {
+            (true, _) => self.refresh(id, cx),
+            (false, true) => self.refresh_guide(id, cx),
+            (false, false) => {}
         }
     }
 
@@ -571,7 +574,7 @@ impl Player {
 
     /// Runs a download in the background, showing `status` while it runs. Downloads run side
     /// by side; what they store goes through the database's writer thread. Then it reloads the
-    /// list and calls `then`, or shows why it failed.
+    /// list and calls `then`, or shows why it failed. One already running isn't run again.
     fn run(
         &mut self,
         status: String,
@@ -579,6 +582,9 @@ impl Player {
         then: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) {
+        if self.loading.contains(&status) {
+            return;
+        }
         self.loading.push(status.clone());
         cx.notify();
         cx.spawn(async move |this, cx| {
