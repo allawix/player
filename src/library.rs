@@ -9,7 +9,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::avatar::Avatar;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant};
+use gpui_kit::component::empty::{Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
@@ -381,6 +381,25 @@ impl Player {
             .min_h_0()
             .child(list.track_scroll(scroll).size_full().pb_2())
             .vertical_scrollbar(scroll)
+    }
+
+    /// What a newcomer sees, with no playlist yet: a way to add one.
+    pub(crate) fn welcome(&self, cx: &Context<Self>) -> Empty {
+        let player = cx.weak_entity();
+        Empty::new()
+            .flex_1()
+            .header(
+                EmptyHeader::new()
+                    .media(EmptyMedia::new().with_variant(EmptyMediaVariant::Icon).child(Icon::new(IconName::Tv)))
+                    .title(EmptyTitle::new().child("Add a playlist"))
+                    .description(
+                        EmptyDescription::new()
+                            .child("The address of an M3U list, or the Xtream Codes login your IPTV provider gave you."),
+                    ),
+            )
+            .content(EmptyContent::new().child(Button::new("welcome-add").primary().label("Add playlist").on_click(
+                move |_, window, cx| dialog::add(player.clone(), window, cx),
+            )))
     }
 
     fn empty(&self, cx: &Context<Self>) -> AnyElement {

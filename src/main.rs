@@ -120,11 +120,11 @@ impl Player {
         let video = video::open(window, cx);
         let db = Db::open();
         ui::apply_theme(&db.setting(dialog::THEME), window, cx);
-        let sources = load_sources(&db);
-        // The playlist shown last time, or the first.
+        let sources = db.sources();
+        // The playlist shown last time, or the first, if there's any.
         let last = db.setting(PLAYLIST).parse::<i64>().ok();
-        let home = sources.iter().find(|source| Some(source.id) == last).unwrap_or(&sources[0]);
-        let (view, home) = (source_view(home), home.id);
+        let home = sources.iter().find(|source| Some(source.id) == last).or(sources.first());
+        let (view, home) = (home.map_or(View::Favorites, source_view), home.map_or(0, |home| home.id));
 
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         let seek = cx.new(|_| SliderState::new().min(0.).max(SEEK_STEPS));
@@ -494,7 +494,7 @@ impl Player {
 
     /// Shows a source the add dialog just stored, and loads its TV guide.
     fn added(&mut self, id: i64, cx: &mut Context<Self>) {
-        self.sources = load_sources(&self.db);
+        self.sources = self.db.sources();
         self.view = source_view(self.source(id));
         self.reload(cx);
         self.refresh_guide(id, cx);
@@ -552,9 +552,9 @@ impl Player {
 
     fn remove_source(&mut self, id: i64, cx: &mut Context<Self>) {
         self.db.remove_source(id);
-        self.sources = load_sources(&self.db);
+        self.sources = self.db.sources();
         if self.home == id {
-            self.view = source_view(&self.sources[0]);
+            self.view = self.sources.first().map_or(View::Favorites, source_view);
         }
         self.reload(cx);
     }
@@ -585,7 +585,7 @@ impl Player {
             let result = cx.background_executor().spawn(async move { job() }).await;
             this.update(cx, |this, cx| {
                 this.loading.retain(|loading| *loading != status);
-                this.sources = load_sources(&this.db);
+                this.sources = this.db.sources();
                 this.reload(cx);
                 match result {
                     Ok(()) => then(this, cx),
@@ -760,7 +760,10 @@ impl Render for Player {
             .min_h_0()
             .flex()
             .when(list, |body| body.child(self.panel(cx)))
-            .when(!watching, |body| body.child(self.nav(cx)).child(self.browse(cx)))
+            .when(!watching, |body| match self.sources.is_empty() {
+                true => body.child(self.welcome(cx)),
+                false => body.child(self.nav(cx)).child(self.browse(cx)),
+            })
             .child(match watching {
                 true => video.flex_1().h_full(),
                 false => video.size_0(),
@@ -807,16 +810,6 @@ fn source_icon(kind: SourceKind) -> IconName {
 /// The view a source opens on: its first kind of item, at the top.
 fn source_view(source: &Source) -> View {
     View::Source { id: source.id, kind: source.kind.kinds()[0], category: None, open: None }
-}
-
-/// The stored sources, making an empty playlist first if there are none, so there's always one.
-fn load_sources(db: &Db) -> Vec<Source> {
-    let sources = db.sources();
-    if !sources.is_empty() {
-        return sources;
-    }
-    db.save_source(&Source::new("Playlist".into(), SourceKind::Playlist, String::new(), String::new(), String::new())).unwrap();
-    db.sources()
 }
 
 fn main() {
