@@ -112,6 +112,14 @@ const MIGRATIONS: &[&str] = &[
     // The audio and subtitle track chosen for each item, as mpv's `aid` and `sid`.
     "ALTER TABLE items ADD COLUMN aid TEXT NOT NULL DEFAULT 'auto';
      ALTER TABLE items ADD COLUMN sid TEXT NOT NULL DEFAULT 'auto';",
+    // Audio and subtitle files added to items, with the mpv command that adds each:
+    // `audio-add` or `sub-add`.
+    "CREATE TABLE track_files (
+         item_id INTEGER NOT NULL REFERENCES items (id) ON DELETE CASCADE,
+         command TEXT NOT NULL,
+         path TEXT NOT NULL,
+         PRIMARY KEY (item_id, path)
+     );",
 ];
 
 const UPSERT_ITEM: &str = "
@@ -515,6 +523,24 @@ impl Db {
     /// Keeps the track chosen for an item: `property` is "aid" or "sid", `track` mpv's value for it.
     pub fn set_track(&self, item_id: i64, property: &str, track: &str) {
         self.0.execute(&format!("UPDATE items SET {property} = ?2 WHERE id = ?1"), params![item_id, track]).unwrap();
+    }
+
+    /// The files added to an item as tracks, in the order they were added: each one's mpv
+    /// command, `audio-add` or `sub-add`, and path.
+    pub fn track_files(&self, item_id: i64) -> Vec<(String, String)> {
+        let mut statement =
+            self.0.prepare_cached("SELECT command, path FROM track_files WHERE item_id = ?1 ORDER BY rowid").unwrap();
+        let files = statement.query_map([item_id], |row| Ok((row.get(0)?, row.get(1)?)));
+        files.unwrap().map(Result::unwrap).collect()
+    }
+
+    pub fn add_track_file(&self, item_id: i64, command: &str, path: &str) {
+        self.0
+            .execute(
+                "INSERT OR IGNORE INTO track_files (item_id, command, path) VALUES (?1, ?2, ?3)",
+                params![item_id, command, path],
+            )
+            .unwrap();
     }
 
     pub fn remove_item(&self, id: i64) {

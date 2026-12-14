@@ -162,25 +162,25 @@ fn tracks_menu(
         };
         let menu = menu.min_w(px(240.)).max_h(px(480.)).scrollable(true).label("Audio");
         let menu = tracks(&mpv, "audio").into_iter().fold(menu, |menu, track| pick(menu, "aid", track));
-        let menu = menu.when(files, |menu| menu.item(add_file(mpv.clone(), "audio-add")));
+        let menu = menu.when(files, |menu| menu.item(add_file(player.clone(), "audio-add", "aid")));
         let subtitles = tracks(&mpv, "sub");
         let off = !subtitles.iter().any(|(_, _, playing)| *playing);
         let menu = pick(menu.separator().label("Subtitles"), "sid", ("no".into(), "Off".into(), off));
         let menu = subtitles.into_iter().fold(menu, |menu, track| pick(menu, "sid", track));
-        menu.when(files, |menu| menu.item(add_file(mpv.clone(), "sub-add")))
+        menu.when(files, |menu| menu.item(add_file(player.clone(), "sub-add", "sid")))
     }
 }
 
-/// A menu item that asks for a file, then has mpv add it to the video as a track and play it:
-/// `add` is `audio-add` or `sub-add`.
-fn add_file(mpv: Arc<Mpv>, add: &'static str) -> PopupMenuItem {
+/// A menu item that asks for a file, then adds it to the video as a track and plays it: `add`
+/// is `audio-add` or `sub-add`, and `property` the track's, `aid` or `sid`.
+fn add_file(player: WeakEntity<Player>, add: &'static str, property: &'static str) -> PopupMenuItem {
     PopupMenuItem::new("From a file…").icon(IconName::Folder).on_click(move |_, _, cx| {
         let options = PathPromptOptions { files: true, directories: false, multiple: false, prompt: None };
-        let (paths, mpv) = (cx.prompt_for_paths(options), mpv.clone());
-        cx.spawn(async move |_| {
+        let (paths, player) = (cx.prompt_for_paths(options), player.clone());
+        cx.spawn(async move |cx| {
             if let Ok(Ok(Some(paths))) = paths.await {
                 for path in paths {
-                    mpv.command(&[add, &path.to_string_lossy(), "select"]);
+                    player.update(cx, |this, _| this.add_track_file(add, property, &path.to_string_lossy())).ok();
                 }
             }
         })

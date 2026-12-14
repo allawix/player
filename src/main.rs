@@ -76,6 +76,9 @@ struct Player {
     path: String,
     /// Where to resume the item that just started, once mpv knows its length.
     resume: Option<f64>,
+    /// The item that just started, whose added files and chosen tracks wait for mpv to know
+    /// its tracks.
+    restore: Option<i64>,
     /// When the playing item's position was last saved.
     saved: Instant,
     /// The item played last, still marked in the lists once it stops.
@@ -184,6 +187,7 @@ impl Player {
             playing: None,
             path: String::new(),
             resume: None,
+            restore: None,
             saved: Instant::now(),
             last: None,
             list: true,
@@ -399,7 +403,7 @@ impl Player {
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.save_progress();
         self.video.mpv.command(&["stop"]);
-        (self.playing, self.resume) = (None, None);
+        (self.playing, self.resume, self.restore) = (None, None, None);
         if window.is_fullscreen() {
             window.toggle_fullscreen();
         }
@@ -455,6 +459,17 @@ impl Player {
         self.video.mpv.command(&["set", property, track]);
         if let Some(item) = &self.playing {
             self.db.set_track(item.id, property, track);
+        }
+    }
+
+    /// Adds a file to what plays as a track and plays it, `add` being "audio-add" or "sub-add"
+    /// and `property` "aid" or "sid". The file and the choice are kept for what plays.
+    fn add_track_file(&mut self, add: &str, property: &str, path: &str) {
+        let mpv = &self.video.mpv;
+        mpv.command(&[add, path, "select"]);
+        if let Some(item) = &self.playing {
+            self.db.add_track_file(item.id, add, path);
+            self.db.set_track(item.id, property, &mpv.text(property));
         }
     }
 
@@ -585,12 +600,25 @@ impl Player {
             if let Some(item) = self.db.item_by_url(&path) {
                 self.db.watched(item.id);
                 self.resume = item.progress().map(|_| item.position);
+                self.restore = Some(item.id);
                 self.playing = Some(item);
             }
         }
         if let Some(resume) = self.resume.filter(|_| mpv.number("duration") > 0.) {
             mpv.command(&["seek", &resume.to_string(), "absolute"]);
             self.resume = None;
+        }
+        // Its files go back in, in the order they were added so they get the same track ids,
+        // then the tracks chosen, which can be among them.
+        if let Some(id) = self.restore.filter(|_| mpv.number("track-list/count") > 0.) {
+            for (add, path) in self.db.track_files(id) {
+                mpv.command(&[&add, &path, "auto"]);
+            }
+            let [aid, sid] = self.db.tracks(id);
+            for (property, track) in [("aid", aid), ("sid", sid)].into_iter().filter(|(_, track)| track != "auto") {
+                mpv.command(&["set", property, &track]);
+            }
+            self.restore = None;
         }
         if self.saved.elapsed() > Duration::from_secs(10) {
             self.save_progress();
