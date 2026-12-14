@@ -44,6 +44,8 @@ const CONTROLS: f32 = 84.;
 const NAV: f32 = 256.;
 /// Width of the list beside the video while watching.
 const PANEL: f32 = 360.;
+/// The setting for the playlist shown last, to show it again at the next start.
+const PLAYLIST: &str = "playlist";
 /// The seek bar's steps: a thousandth of the video each.
 const SEEK_STEPS: f32 = 1000.;
 
@@ -119,7 +121,10 @@ impl Player {
         let db = Db::open();
         ui::apply_theme(&db.setting(dialog::THEME), window, cx);
         let sources = load_sources(&db);
-        let (view, home) = (source_view(&sources[0]), sources[0].id);
+        // The playlist shown last time, or the first.
+        let last = db.setting(PLAYLIST).parse::<i64>().ok();
+        let home = sources.iter().find(|source| Some(source.id) == last).unwrap_or(&sources[0]);
+        let (view, home) = (source_view(home), home.id);
 
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         let seek = cx.new(|_| SliderState::new().min(0.).max(SEEK_STEPS));
@@ -236,7 +241,10 @@ impl Player {
         }
         self.categories = match &self.view {
             View::Source { id, kind, .. } => {
-                self.home = *id;
+                if self.home != *id {
+                    self.home = *id;
+                    self.db.set_setting(PLAYLIST, &id.to_string());
+                }
                 self.db.categories(*id, *kind)
             }
             View::Favorites | View::Recent => Vec::new(),
