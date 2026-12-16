@@ -9,7 +9,7 @@ base64 = "0.22"
 futures = "0.3"
 # GPUI with its component library, on GPUI Fast, whose menus open above the window, and so
 # above the video.
-gpui-kit = { version = "0.13", default-features = false, features = ["gpui-fast", "component", "assets", "x11"] }
+gpui-kit = { version = "1.0", default-features = false, features = ["gpui-fast", "component", "assets", "x11"] }
 libc = "0.2"
 quick-xml = "0.42"
 raw-window-handle = "0.6"
