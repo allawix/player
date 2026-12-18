@@ -669,6 +669,8 @@ impl Player {
         // mpv names a stream by its file name until the stream reports a real title.
         if path != self.titled && title != mpv.text("filename") {
             self.db.learn_title(&path, &title);
+            // A video titled by its address takes that title, here too.
+            self.playing = self.playing.take().and_then(|item| self.db.item(item.id));
             self.titled = path;
             self.reload(cx);
         }

@@ -22,12 +22,11 @@ impl Player {
         // Movies and episodes can take audio and subtitles from files.
         let files = self.playing.as_ref().is_some_and(|item| matches!(item.kind, Kind::Movie | Kind::Episode));
         let (muted, paused) = (mpv.flag("mute"), mpv.flag("pause"));
-        // A playlist's name for what plays, but mpv's for a video added by its address, which
-        // names it better than the address does.
-        let title = self.playing.as_ref().map(|item| match item.kind {
-            Kind::Video => mpv.text("media-title"),
-            Kind::Live | Kind::Movie | Kind::Series | Kind::Episode => item.title.clone(),
-        });
+        // The playlist's name for what plays, then the stream's own, when it reports one: mpv
+        // names a stream by its file name until it does.
+        let title = self.playing.as_ref().map(|item| item.title.clone());
+        let stream = mpv.text("media-title");
+        let stream = Some(stream).filter(|stream| *stream != mpv.text("filename") && Some(stream) != title.as_ref());
         let on_now = self.playing.as_ref().map(|item| self.subtitle(item)).filter(|text| !text.is_empty());
         // The stream's full address, so it can be copied and opened elsewhere. It's the item's,
         // not mpv's, which mpv drops when the stream fails to play.
@@ -95,6 +94,9 @@ impl Player {
                                             .font_weight(FontWeight::MEDIUM)
                                             .child(title.unwrap_or_else(|| "Nothing playing".into())),
                                     )
+                                    .children(stream.map(|text| {
+                                        div().min_w_0().truncate().text_color(theme.muted_foreground).child(text)
+                                    }))
                                     .children(on_now.map(|text| {
                                         div().min_w_0().truncate().text_color(theme.muted_foreground).child(text)
                                     })),
