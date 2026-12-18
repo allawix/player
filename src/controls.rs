@@ -29,8 +29,9 @@ impl Player {
             Kind::Live | Kind::Movie | Kind::Series | Kind::Episode => item.title.clone(),
         });
         let on_now = self.playing.as_ref().map(|item| self.subtitle(item)).filter(|text| !text.is_empty());
-        // The stream's full address, so it can be copied and opened elsewhere.
-        let url = mpv.text("path");
+        // The stream's full address, so it can be copied and opened elsewhere. It's the item's,
+        // not mpv's, which mpv drops when the stream fails to play.
+        let url = self.playing.as_ref().map_or(String::new(), |item| item.url.clone());
 
         let time = |text: &Entity<Text>| div().w_16().flex_none().text_xs().text_color(theme.muted_foreground).child(text.clone());
         let seek = match live {
