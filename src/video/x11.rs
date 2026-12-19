@@ -39,6 +39,7 @@ pub fn open(parent: u32) -> Video {
             conn.configure_window(child, &size).unwrap();
             conn.flush().unwrap();
         }),
+        placed: Default::default(),
         release: Box::new(|| {}),
     }
 }

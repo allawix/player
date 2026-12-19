@@ -71,6 +71,7 @@ pub fn open(display: *mut c_void, parent: *mut c_void) -> Video {
             sender.send(Message::Resize((width * scale) as i32, (height * scale) as i32)).unwrap();
         }),
         // The render thread frees its render context, as mpv requires before it ends.
+        placed: Default::default(),
         release: Box::new(move || {
             close.send(Message::Close).unwrap();
             thread.join().unwrap();

@@ -21,14 +21,22 @@ pub struct Video {
     /// Places the surface over the video area: its left and top edges, width and height in
     /// logical pixels, then the scale.
     resize: Box<dyn FnMut([f32; 4], f32)>,
+    /// Where the surface is, as last placed.
+    placed: ([f32; 4], f32),
     /// Lets go of what mpv draws with, before mpv ends.
     release: Box<dyn FnOnce()>,
 }
 
 impl Video {
+    /// Places the surface over `area`. The window draws often, but the surface moves only when
+    /// the area changes: each move reaches the system's windowing and mpv's renderer.
     pub fn resize(&mut self, area: Bounds<Pixels>, scale: f32) {
         let (origin, size) = (area.origin, area.size);
-        (self.resize)([origin.x.into(), origin.y.into(), size.width.into(), size.height.into()], scale);
+        let placed: ([f32; 4], f32) = ([origin.x.into(), origin.y.into(), size.width.into(), size.height.into()], scale);
+        if placed != self.placed {
+            self.placed = placed;
+            (self.resize)(placed.0, placed.1);
+        }
     }
 
     /// Ends mpv for good, so that none of its threads outlive the app's windows and libraries.

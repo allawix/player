@@ -19,6 +19,7 @@ pub fn open(parent: isize) -> Video {
         resize: Box::new(move |[left, top, width, height], scale| unsafe {
             MoveWindow(child, (left * scale) as i32, (top * scale) as i32, (width * scale) as i32, (height * scale) as i32, 1);
         }),
+        placed: Default::default(),
         release: Box::new(|| {}),
     }
 }

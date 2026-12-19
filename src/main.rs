@@ -821,6 +821,12 @@ fn source_view(source: &Source) -> View {
 }
 
 fn main() {
+    // The Windows build has no terminal: a crash leaves its reason in the data folder too.
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        std::fs::write(db::folder().join("crash.txt"), info.to_string()).ok();
+        report(info);
+    }));
     #[cfg(windows)]
     mpv::unpack();
     let app = gpui_kit::application().with_assets(ui::Icons).with_http_client(Arc::new(ui::Http));

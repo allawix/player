@@ -55,7 +55,7 @@ impl Controls {
         controls.PlaybackPositionChangeRequested(&TypedEventHandler::<SystemMediaTransportControls, PlaybackPositionChangeRequestedEventArgs>::new(
             move |_, args| {
                 let position = args.ok()?.RequestedPlaybackPosition()?;
-                send.unbounded_send(Command::Position(position.Duration as f64 / 1e7)).ok();
+                send.unbounded_send(Command::Position(position.ticks() as f64 / 1e7)).ok();
                 Ok(())
             },
         ))?;
@@ -97,7 +97,7 @@ impl Controls {
 
     fn timeline(&self, length: f64, position: f64) -> Result<()> {
         // Times count in 100 nanoseconds.
-        let time = |seconds: f64| TimeSpan { Duration: (seconds * 1e7) as i64 };
+        let time = |seconds: f64| TimeSpan::from_ticks((seconds * 1e7) as i64);
         let timeline = SystemMediaTransportControlsTimelineProperties::new()?;
         timeline.SetStartTime(time(0.))?;
         timeline.SetMinSeekTime(time(0.))?;
