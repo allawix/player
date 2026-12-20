@@ -9,6 +9,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SCHEMA: &str = "
 PRAGMA journal_mode = WAL;
+-- With WAL, a commit needn't wait for the disk: the database stays whole, and big lists are
+-- stored in many commits.
+PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
 
 -- Where items come from: a playlist of URLs the user typed, an IPTV list (M3U), or an Xtream
@@ -329,6 +332,10 @@ static WRITER: LazyLock<Sender<Write>> = LazyLock::new(|| {
     sender
 });
 
+/// How many rows a big write stores in each of its transactions. The window's own writes wait for
+/// the transaction under way, so each is kept short.
+const CHUNK: usize = 1000;
+
 /// Makes a write on the writer thread, after the ones before it, and returns its result.
 /// Downloads call it from the background, once they have what to store.
 pub fn write<T: Send + 'static>(write: impl FnOnce(&mut Db) -> T + Send + 'static) -> T {
@@ -403,14 +410,37 @@ impl Db {
         self.0.transaction_with_behavior(TransactionBehavior::Immediate)
     }
 
+    /// Stores many rows through `sql`, `CHUNK` rows to a transaction. `store` gets each row with
+    /// its place among them.
+    fn store_rows<T>(
+        &mut self,
+        sql: &str,
+        rows: &[T],
+        mut store: impl FnMut(&mut rusqlite::CachedStatement, usize, &T) -> rusqlite::Result<()>,
+    ) -> rusqlite::Result<()> {
+        for (chunk, rows) in rows.chunks(CHUNK).enumerate() {
+            let transaction = self.write()?;
+            {
+                let mut statement = transaction.prepare_cached(sql)?;
+                for (index, row) in rows.iter().enumerate() {
+                    store(&mut statement, chunk * CHUNK + index, row)?;
+                }
+            }
+            transaction.commit()?;
+        }
+        Ok(())
+    }
+
     /// Replaces a source's categories and items with what it lists now. Items it still lists keep
     /// their rows. Episodes stay too: they're listed when their series is opened, not here.
+    /// Items are stored a chunk at a time, and those it no longer lists go last.
     pub fn store_catalog(&mut self, source_id: i64, catalog: &Catalog) -> rusqlite::Result<()> {
-        let transaction = self.write()?;
-        let generation: i64 = transaction
+        let generation: i64 = self
+            .0
             .query_row("SELECT coalesce(max(generation), 0) + 1 FROM items WHERE source_id = ?1", [source_id], |row| {
                 row.get(0)
             })?;
+        let transaction = self.write()?;
         transaction.execute("DELETE FROM categories WHERE source_id = ?1", [source_id])?;
         {
             let mut category = transaction
@@ -418,22 +448,20 @@ impl Db {
             for c in &catalog.categories {
                 category.execute(params![source_id, c.kind.as_str(), c.key, c.name])?;
             }
-            let mut item = transaction.prepare_cached(UPSERT_ITEM)?;
-            for (position, i) in catalog.items.iter().enumerate() {
-                upsert(&mut item, source_id, i, None, position, generation)?;
-            }
         }
-        transaction
-            .execute(
-                "DELETE FROM items WHERE source_id = ?1 AND kind != 'episode' AND generation < ?2",
-                params![source_id, generation],
-            )?;
-        transaction
-            .execute(
-                "UPDATE sources SET guide = ?2, updated = ?3 WHERE id = ?1",
-                params![source_id, catalog.guide.as_deref().unwrap_or(""), now()],
-            )?;
-        transaction.commit()
+        transaction.commit()?;
+        self.store_rows(UPSERT_ITEM, &catalog.items, |statement, position, item| {
+            upsert(statement, source_id, item, None, position, generation)
+        })?;
+        self.0.execute(
+            "DELETE FROM items WHERE source_id = ?1 AND kind != 'episode' AND generation < ?2",
+            params![source_id, generation],
+        )?;
+        self.0.execute(
+            "UPDATE sources SET guide = ?2, updated = ?3 WHERE id = ?1",
+            params![source_id, catalog.guide.as_deref().unwrap_or(""), now()],
+        )?;
+        Ok(())
     }
 
     /// Stores a series' details, and its episodes in the order given.
@@ -461,19 +489,17 @@ impl Db {
         Ok(())
     }
 
-    /// Replaces a source's TV guide.
+    /// Replaces a source's TV guide, removing the old programs and storing the new ones a chunk
+    /// at a time. A channel first drawn meanwhile shows what's stored so far.
     pub fn store_guide(&mut self, source_id: i64, programs: &[Program]) -> rusqlite::Result<()> {
-        let transaction = self.write()?;
-        transaction.execute("DELETE FROM programs WHERE source_id = ?1", [source_id])?;
-        {
-            let mut program = transaction
-                .prepare_cached("INSERT INTO programs (source_id, epg_id, start, stop, title) VALUES (?1, ?2, ?3, ?4, ?5)")?;
-            for p in programs {
-                program.execute(params![source_id, p.epg_id, p.start, p.stop, p.title])?;
-            }
-        }
-        transaction.execute("UPDATE sources SET guide_updated = ?2 WHERE id = ?1", params![source_id, now()])?;
-        transaction.commit()
+        let remove = format!("DELETE FROM programs WHERE rowid IN (SELECT rowid FROM programs WHERE source_id = ?1 LIMIT {CHUNK})");
+        while self.0.execute(&remove, [source_id])? > 0 {}
+        let insert = "INSERT INTO programs (source_id, epg_id, start, stop, title) VALUES (?1, ?2, ?3, ?4, ?5)";
+        self.store_rows(insert, programs, |statement, _, p| {
+            statement.execute(params![source_id, p.epg_id, p.start, p.stop, p.title]).map(drop)
+        })?;
+        self.0.execute("UPDATE sources SET guide_updated = ?2 WHERE id = ?1", params![source_id, now()])?;
+        Ok(())
     }
 
     /// Replaces what a source's TV guide has for one of its channels.
