@@ -2098,7 +2098,7 @@ dependencies = [
  "async-channel",
  "data-url",
  "futures",
- "gpui-fast",
+ "gpui",
  "gpui-pre-macros",
  "gpui_sum_tree",
  "html5ever",
@@ -2137,9 +2137,9 @@ dependencies = [
  "anyhow",
  "core-text",
  "enum-iterator",
+ "gpui",
  "gpui-base",
  "gpui-component-macros",
- "gpui-fast",
  "gpui-kit-assets",
  "gpui-pre-macros",
  "gpui_sum_tree",
@@ -2554,14 +2554,14 @@ version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2b2797e88b77e930850d93578ae78d0d650e77a0a586bb05e0b8a275aeb9ab31"
 dependencies = [
+ "gpui",
  "gpui-base",
  "gpui-component",
- "gpui-fast",
  "gpui-fast-platform",
- "gpui-fast-web",
  "gpui-kit-assets",
  "gpui-pre-macros",
  "gpui_platform",
+ "gpui_platform_web",
 ]
 
 [[package]]
@@ -2571,7 +2571,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7bf6f23ad9a0092be888e41ae8d9b7f4eba4d269353c0e26490ed9e4aba0a874"
 dependencies = [
  "anyhow",
- "gpui-fast",
+ "gpui",
  "log",
  "reqwest",
  "rust-embed",
