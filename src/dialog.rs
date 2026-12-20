@@ -221,7 +221,8 @@ impl SourceForm {
             let id = db::write(move |db| {
                 let id = db.save_source(&source)?;
                 catalog.map_or(Ok(()), |catalog| db.store_catalog(id, &catalog)).map(|()| id)
-            })?;
+            })
+            .await?;
             tv::Result::Ok(id)
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -311,34 +312,41 @@ pub const LIVE_FORMAT: &str = "live_format";
 /// The setting for the theme: empty to follow the system, the default, or "light" or "dark".
 pub const THEME: &str = "theme";
 
+/// The themes, as the setting has them: following the system, light and dark.
+const THEMES: [&str; 3] = ["", "light", "dark"];
+
 pub fn settings(window: &mut Window, cx: &mut App) {
-    let settings = cx.new(|_| Settings { db: Db::open() });
+    let db = Db::open();
+    let theme = THEMES.iter().position(|theme| *theme == db.setting(THEME)).unwrap_or_default();
+    let settings = cx.new(|_| Settings { theme, hls: db.setting(LIVE_FORMAT) == "hls" });
     show("Settings", settings, window, cx);
 }
 
-/// The player's settings. Each change is saved at once, and applies from the next channel.
+/// The player's settings, as chosen. Each change is saved at once, and applies from the next channel.
 struct Settings {
-    db: Db,
+    theme: usize,
+    hls: bool,
 }
 
 impl Render for Settings {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        const THEMES: [&str; 3] = ["", "light", "dark"];
-        let theme = THEMES.iter().position(|theme| *theme == self.db.setting(THEME));
         let appearance = RadioGroup::horizontal("theme")
             .children(["System", "Light", "Dark"])
-            .selected_index(theme)
+            .selected_index(Some(self.theme))
             .on_change(cx.listener(|this, index: &usize, window, cx| {
-                this.db.set_setting(THEME, THEMES[*index]);
-                ui::apply_theme(THEMES[*index], window, cx);
+                let theme = THEMES[*index];
+                this.theme = *index;
+                db::save(move |db| db.set_setting(THEME, theme));
+                ui::apply_theme(theme, window, cx);
                 cx.notify();
             }));
-        let hls = self.db.setting(LIVE_FORMAT) == "hls";
         let format = RadioGroup::vertical("live-format")
             .children(["MPEG-TS (recommended)", "HLS"])
-            .selected_index(Some(usize::from(hls)))
+            .selected_index(Some(usize::from(self.hls)))
             .on_change(cx.listener(|this, index: &usize, _, cx| {
-                this.db.set_setting(LIVE_FORMAT, if *index == 1 { "hls" } else { "" });
+                this.hls = *index == 1;
+                let format = if this.hls { "hls" } else { "" };
+                db::save(move |db| db.set_setting(LIVE_FORMAT, format));
                 cx.notify();
             }));
         Form::new().child(Field::new().label("Appearance").child(appearance)).child(

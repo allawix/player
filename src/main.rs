@@ -234,6 +234,7 @@ impl Player {
     /// its details may have just arrived.
     fn reload(&mut self, cx: &mut Context<Self>) {
         let query = db::normalize(self.search.read(cx).value().trim());
+        self.sources = self.db.sources();
         if let View::Source { open: Some(item), .. } = &mut self.view
             && let Some(fresh) = self.db.item(item.id)
         {
@@ -244,7 +245,7 @@ impl Player {
             && id != self.home
         {
             self.home = id;
-            self.db.set_setting(PLAYLIST, &id.to_string());
+            db::save(move |db| db.set_setting(PLAYLIST, &id.to_string()));
             self.refresh_stale(cx);
         }
         self.categories = match &self.view {
@@ -313,14 +314,16 @@ impl Player {
         self.season = None;
         self.clear_search(window, cx);
         let status = format!("Loading {}…", item.title);
-        let job = move || match item.kind {
-            Kind::Series => {
-                let (details, episodes) = tv::series(&source, &item.key)?;
-                Ok(db::write(move |db| db.store_series(source.id, item.id, &details, &episodes))?)
-            }
-            _ => {
-                let details = tv::movie(&source, &item.key)?;
-                Ok(db::write(move |db| db.store_details(item.id, &details))?)
+        let job = async move {
+            match item.kind {
+                Kind::Series => {
+                    let (details, episodes) = tv::series(&source, &item.key)?;
+                    Ok(db::write(move |db| db.store_series(source.id, item.id, &details, &episodes)).await?)
+                }
+                _ => {
+                    let details = tv::movie(&source, &item.key)?;
+                    Ok(db::write(move |db| db.store_details(item.id, &details)).await?)
+                }
             }
         };
         self.run(status, job, |_, _| {}, cx);
@@ -390,7 +393,8 @@ impl Player {
         }
         // Says what's on, as a TV does, which matters most in fullscreen, where nothing else does.
         mpv.command(&["show-text", &item.title, "2500"]);
-        self.db.watched(item.id);
+        let id = item.id;
+        db::save(move |db| db.watched(id));
         self.last = Some(item.id);
         // An Xtream channel's own short guide, asked by its stream, says what's on it more surely
         // and more freshly than the account's full TV guide does.
@@ -398,9 +402,9 @@ impl Player {
         if item.kind == Kind::Live && source.kind == SourceKind::Xtream && !item.epg_id.is_empty() {
             let (key, epg_id) = (item.key.clone(), item.epg_id.clone());
             let status = format!("Loading what's on {}…", item.title);
-            let job = move || {
+            let job = async move {
                 let programs = tv::short_guide(&source, &key, &epg_id)?;
-                Ok(db::write(move |db| db.store_channel_guide(source.id, &epg_id, &programs))?)
+                Ok(db::write(move |db| db.store_channel_guide(source.id, &epg_id, &programs)).await?)
             };
             self.run(status, job, |this, cx| this.guide_changed(cx), cx);
         }
@@ -424,7 +428,8 @@ impl Player {
     fn save_progress(&mut self) {
         let (position, duration) = (self.video.mpv.number("time-pos"), self.video.mpv.number("duration"));
         if let Some(item) = self.playing.as_ref().filter(|item| item.kind != Kind::Live && duration > 0.) {
-            self.db.save_progress(item.id, position, duration);
+            let id = item.id;
+            db::save(move |db| db.save_progress(id, position, duration));
             self.saved = Instant::now();
         }
     }
@@ -468,7 +473,8 @@ impl Player {
     fn pick_track(&mut self, property: &str, track: &str) {
         self.video.mpv.command(&["set", property, track]);
         if let Some(item) = &self.playing {
-            self.db.set_track(item.id, property, track);
+            let (id, property, track) = (item.id, property.to_string(), track.to_string());
+            db::save(move |db| db.set_track(id, &property, &track));
         }
     }
 
@@ -478,8 +484,12 @@ impl Player {
         let mpv = &self.video.mpv;
         mpv.command(&[add, path, "select"]);
         if let Some(item) = &self.playing {
-            self.db.add_track_file(item.id, add, path);
-            self.db.set_track(item.id, property, &mpv.text(property));
+            let (id, add, path, property, track) =
+                (item.id, add.to_string(), path.to_string(), property.to_string(), mpv.text(property));
+            db::save(move |db| {
+                db.add_track_file(id, &add, &path);
+                db.set_track(id, &property, &track);
+            });
         }
     }
 
@@ -489,9 +499,10 @@ impl Player {
         let Some(playlist) = playlist else {
             return;
         };
-        self.db.add_video(playlist.id, &url);
+        let id = playlist.id;
         self.video.mpv.command(&["loadfile", &url, "append-play"]);
         self.clear_search(window, cx);
+        self.change(move |db| db.add_video(id, &url), cx);
     }
 
     /// Shows a source the add dialog just stored, and loads its TV guide.
@@ -521,9 +532,9 @@ impl Player {
     fn refresh(&mut self, id: i64, cx: &mut Context<Self>) {
         let source = self.source(id).clone();
         let status = format!("Loading {}…", source.name);
-        let job = move || {
+        let job = async move {
             let catalog = tv::catalog(&source)?;
-            Ok(db::write(move |db| db.store_catalog(source.id, &catalog))?)
+            Ok(db::write(move |db| db.store_catalog(source.id, &catalog)).await?)
         };
         self.run(status, job, move |this, cx| this.refresh_guide(id, cx), cx);
     }
@@ -535,9 +546,9 @@ impl Player {
             return;
         }
         let status = format!("Loading the TV guide of {}…", source.name);
-        let job = move || {
+        let job = async move {
             let guide = tv::guide(&source.guide)?;
-            Ok(db::write(move |db| db.store_guide(source.id, &guide))?)
+            Ok(db::write(move |db| db.store_guide(source.id, &guide)).await?)
         };
         self.run(status, job, |this, cx| this.guide_changed(cx), cx);
     }
@@ -554,22 +565,28 @@ impl Player {
     }
 
     fn remove_source(&mut self, id: i64, cx: &mut Context<Self>) {
-        self.db.remove_source(id);
-        self.sources = self.db.sources();
         if self.home == id {
-            self.view = self.sources.first().map_or(View::Favorites, source_view);
+            self.view = self.sources.iter().find(|source| source.id != id).map_or(View::Favorites, source_view);
         }
-        self.reload(cx);
+        self.change(move |db| db.remove_source(id), cx);
     }
 
     fn toggle_favorite(&mut self, item_id: i64, cx: &mut Context<Self>) {
-        self.db.toggle_favorite(item_id);
-        self.reload(cx);
+        self.change(move |db| db.toggle_favorite(item_id), cx);
     }
 
     fn remove_item(&mut self, item_id: i64, cx: &mut Context<Self>) {
-        self.db.remove_item(item_id);
-        self.reload(cx);
+        self.change(move |db| db.remove_item(item_id), cx);
+    }
+
+    /// Changes the library in the background, then shows the change.
+    fn change(&mut self, change: impl FnOnce(&mut Db) + Send + 'static, cx: &mut Context<Self>) {
+        let changed = db::write(change);
+        cx.spawn(async move |this, cx| {
+            changed.await;
+            this.update(cx, |this, cx| this.reload(cx)).ok();
+        })
+        .detach();
     }
 
     /// Runs a download in the background, showing `status` while it runs. Downloads run side
@@ -578,7 +595,7 @@ impl Player {
     fn run(
         &mut self,
         status: String,
-        job: impl FnOnce() -> tv::Result<()> + Send + 'static,
+        job: impl Future<Output = tv::Result<()>> + Send + 'static,
         then: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) {
@@ -588,10 +605,9 @@ impl Player {
         self.loading.push(status.clone());
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = cx.background_executor().spawn(async move { job() }).await;
+            let result = cx.background_executor().spawn(job).await;
             this.update(cx, |this, cx| {
                 this.loading.retain(|loading| *loading != status);
-                this.sources = this.db.sources();
                 this.reload(cx);
                 match result {
                     Ok(()) => then(this, cx),
@@ -612,7 +628,8 @@ impl Player {
         if path != self.path {
             self.path = path.clone();
             if let Some(item) = self.db.item_by_url(&path) {
-                self.db.watched(item.id);
+                let id = item.id;
+                db::save(move |db| db.watched(id));
                 self.resume = item.progress().map(|_| item.position);
                 self.restore = Some(item.id);
                 self.playing = Some(item);
@@ -668,11 +685,12 @@ impl Player {
         }
         // mpv names a stream by its file name until the stream reports a real title.
         if path != self.titled && title != mpv.text("filename") {
-            self.db.learn_title(&path, &title);
             // A video titled by its address takes that title, here too.
-            self.playing = self.playing.take().and_then(|item| self.db.item(item.id));
-            self.titled = path;
-            self.reload(cx);
+            if let Some(item) = self.playing.as_mut().filter(|item| item.title == item.url) {
+                item.title = title.clone();
+            }
+            self.titled = path.clone();
+            self.change(move |db| db.learn_title(&path, &title), cx);
         }
     }
 
