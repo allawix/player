@@ -1,4 +1,4 @@
-# Builds the player for Windows and Linux on every push, and puts both in the "latest" release,
+# Builds the player for Windows, Linux and macOS on every push, and puts them all in the "latest" release,
 # whose download links never change.
 name: Build
 
@@ -57,8 +57,26 @@ jobs:
           name: linux
           path: target/release/player
 
+  macos:
+    # Apple Silicon. libmpv comes from Homebrew's mpv, which the player needs installed to run,
+    # as on Linux.
+    runs-on: macos-latest
+    env:
+      RUSTFLAGS: -L /opt/homebrew/lib
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - run: brew install mpv
+      - run: cargo build --release && mv target/release/player player-macos
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos
+          path: player-macos
+
   release:
-    needs: [windows, linux]
+    needs: [windows, linux, macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -72,5 +90,5 @@ jobs:
       # The release is made again each time, so it always holds the newest build.
       - run: |
           gh release delete latest --cleanup-tag --yes || true
-          gh release create latest player.exe player --target "$GITHUB_SHA" --title "Latest build" \
-            --notes "Built from $GITHUB_SHA. Linux needs mpv installed, and \`chmod +x player\` after downloading."
+          gh release create latest player.exe player player-macos --target "$GITHUB_SHA" --title "Latest build" \
+            --notes "Built from $GITHUB_SHA. Linux needs mpv installed, and \`chmod +x player\` after downloading. macOS (Apple Silicon) needs \`brew install mpv\`, then \`chmod +x player-macos && xattr -d com.apple.quarantine player-macos\` after downloading."
